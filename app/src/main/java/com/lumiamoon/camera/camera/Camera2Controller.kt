@@ -17,11 +17,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
-/**
- * Manages Android Camera2 API preview, hardware capability querying,
- * live AE metering telemetry, and constant-memory streaming burst capture
- * supporting up to 400 sharp handheld samples.
- */
 class Camera2Controller(
     private val context: Context,
     private val onTelemetry: (exposureNs: Long, iso: Int, luma01: Double) -> Unit
@@ -185,7 +180,9 @@ class Camera2Controller(
                             if (frameCountTick % 8 != 0) return
                             val exp = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 33_000_000L
                             val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 400
-                            val approxLuma = (0.18 * (10_000_000.0 / maxOf(exp, 1_000_000L))).coerceIn(0.008, 0.35)
+                            // Better full-range daylight-to-night proxy luma
+                            val approxLuma = if (exp < 2_000_000L) 0.22
+                            else (0.18 * (10_000_000.0 / maxOf(exp, 1_000_000L))).coerceIn(0.008, 0.35)
                             onTelemetry(exp, iso, approxLuma)
                         }
                     }, bgHandler)
@@ -196,14 +193,12 @@ class Camera2Controller(
         )
     }
 
-    /**
-     * Streams up to 400 handheld frames one-by-one into [onFrameBytes] so RAM usage stays constant.
-     * Can be stopped cleanly mid-burst via [requestCancelBurst].
-     */
     suspend fun captureBurstStreaming(
         frameCount: Int,
         targetExposureNs: Long,
         targetIso: Int,
+        isDaylightAuto: Boolean,
+        isManual: Boolean,
         onFrameBytes: suspend (done: Int, total: Int, bytes: ByteArray) -> Unit
     ): Int = withContext(Dispatchers.IO) {
         val camera = cameraDevice ?: return@withContext 0
@@ -229,13 +224,14 @@ class Camera2Controller(
                         CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
                     )
                 }
-                if (capabilities.supportsManualExposure) {
+                if (capabilities.supportsManualExposure && (isManual || !isDaylightAuto)) {
                     set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
                     set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExposureNs)
                     set(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
                 } else {
+                    // Daylight auto-pilot or LIMITED/LEGACY fallback keeps exposure safe
                     set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                    set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 2)
+                    set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, if (isDaylightAuto) -1 else 2)
                 }
             }
 

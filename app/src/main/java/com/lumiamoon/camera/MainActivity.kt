@@ -20,6 +20,7 @@ import androidx.lifecycle.lifecycleScope
 import com.lumiamoon.camera.camera.Camera2Controller
 import com.lumiamoon.camera.physics.ExposurePhysics
 import com.lumiamoon.camera.physics.ExposurePlan
+import com.lumiamoon.camera.physics.ManualSettings
 import com.lumiamoon.camera.processing.StreamingStacker
 import com.lumiamoon.camera.storage.MediaStorageHelper
 import com.lumiamoon.camera.ui.LumiaCameraScreen
@@ -33,6 +34,7 @@ class MainActivity : ComponentActivity() {
 
     private var hasPermission = mutableStateOf(false)
     private var dreamFactor = mutableStateOf(0.75f)
+    private var manualSettings = mutableStateOf(ManualSettings(enabled = false))
     private var saveFits = mutableStateOf(true)
     private var isCapturing = mutableStateOf(false)
     private var statusText = mutableStateOf("")
@@ -85,7 +87,8 @@ class MainActivity : ComponentActivity() {
                     meteredExpNs.value,
                     meteredIso.value,
                     meteredLuma.value,
-                    dreamFactor.value
+                    dreamFactor.value,
+                    manualSettings.value
                 ) {
                     derivedStateOf {
                         ExposurePhysics.computePlan(
@@ -93,7 +96,8 @@ class MainActivity : ComponentActivity() {
                             measuredExposureNs = meteredExpNs.value,
                             measuredIso = meteredIso.value,
                             medianLuma01 = meteredLuma.value,
-                            dreamFactor = dreamFactor.value
+                            dreamFactor = dreamFactor.value,
+                            manual = manualSettings.value
                         )
                     }
                 }
@@ -102,12 +106,14 @@ class MainActivity : ComponentActivity() {
                     capabilities = cameraController.capabilities,
                     plan = plan,
                     dreamFactor = dreamFactor.value,
+                    manual = manualSettings.value,
                     saveFits = saveFits.value,
                     isCapturing = isCapturing.value,
                     statusText = statusText.value,
                     progress = progress.value,
                     lastThumbnail = lastThumbnail.value,
                     onDreamChange = { dreamFactor.value = it },
+                    onManualChange = { manualSettings.value = it },
                     onToggleFits = { saveFits.value = !saveFits.value },
                     onCaptureClick = { startStackedCapture(plan) },
                     onCancelClick = {
@@ -133,14 +139,20 @@ class MainActivity : ComponentActivity() {
                 val captured = cameraController.captureBurstStreaming(
                     frameCount = plan.frameCount,
                     targetExposureNs = plan.frameExposureNs,
-                    targetIso = plan.targetIso
+                    targetIso = plan.targetIso,
+                    isDaylightAuto = plan.isDaylightScene && !manualSettings.value.enabled,
+                    isManual = manualSettings.value.enabled
                 ) { done, total, bytes ->
                     withContext(Dispatchers.Default) {
                         stacker.addFrame(bytes)
                     }
                     runOnUiThread {
                         progress.value = (done.toFloat() / total) * 0.90f
-                        statusText.value = "${plan.captureModeLabel}: $done / $total stacked (tap stop to save)"
+                        statusText.value = if (total == 1) {
+                            "Developing photo..."
+                        } else {
+                            "${plan.captureModeLabel}: $done / $total stacked (tap stop to save)"
+                        }
                     }
                 }
 
@@ -154,7 +166,8 @@ class MainActivity : ComponentActivity() {
                 val result = withContext(Dispatchers.Default) {
                     stacker.finalize(
                         evLiftStops = plan.evLiftStops,
-                        dreamFactor = dreamFactor.value
+                        dreamFactor = dreamFactor.value,
+                        isDaylightScene = plan.isDaylightScene && !manualSettings.value.enabled
                     )
                 }
 

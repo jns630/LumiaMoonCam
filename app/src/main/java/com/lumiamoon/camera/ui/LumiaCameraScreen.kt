@@ -2,6 +2,7 @@ package com.lumiamoon.camera.ui
 
 import android.graphics.Bitmap
 import android.view.TextureView
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -23,12 +24,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.lumiamoon.camera.physics.ExposurePlan
+import com.lumiamoon.camera.physics.ManualSettings
 import com.lumiamoon.camera.physics.SensorCapabilities
+import kotlin.math.ln
+import kotlin.math.pow
+import kotlin.math.roundToInt
 
 private val MetroBlack = Color(0xFF000000)
-private val MetroSurface = Color(0xCC0D0D0D)
+private val MetroSurface = Color(0xD90D0D0D)
 private val LumiaCyan = Color(0xFF1BA1E2)
 private val LumiaAmber = Color(0xFFF0A30A)
+private val LumiaGreen = Color(0xFF60A917)
 private val MetroWhite = Color(0xFFFFFFFF)
 private val MetroMuted = Color(0xFFAAAAAA)
 
@@ -37,12 +43,14 @@ fun LumiaCameraScreen(
     capabilities: SensorCapabilities,
     plan: ExposurePlan,
     dreamFactor: Float,
+    manual: ManualSettings,
     saveFits: Boolean,
     isCapturing: Boolean,
     statusText: String,
     progress: Float,
     lastThumbnail: Bitmap?,
     onDreamChange: (Float) -> Unit,
+    onManualChange: (ManualSettings) -> Unit,
     onToggleFits: () -> Unit,
     onCaptureClick: () -> Unit,
     onCancelClick: () -> Unit,
@@ -54,9 +62,7 @@ fun LumiaCameraScreen(
             .background(MetroBlack)
     ) {
         AndroidView(
-            factory = { ctx ->
-                TextureView(ctx).also(onPreviewReady)
-            },
+            factory = { ctx -> TextureView(ctx).also(onPreviewReady) },
             modifier = Modifier.fillMaxSize()
         )
 
@@ -80,9 +86,16 @@ fun LumiaCameraScreen(
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.2.sp
                 )
+                val badgeColor = when (plan.captureModeLabel) {
+                    "SUNLIGHT" -> LumiaGreen
+                    "DAYLIGHT" -> LumiaCyan
+                    "FAST BURST" -> LumiaAmber
+                    "MANUAL" -> MetroWhite
+                    else -> MetroMuted
+                }
                 Text(
-                    text = plan.captureModeLabel,
-                    color = if (plan.captureModeLabel == "FAST BURST") LumiaAmber else MetroMuted,
+                    text = "${plan.captureModeLabel} • EV ${"%.1f".format(plan.measuredEv100)}",
+                    color = badgeColor,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace
@@ -96,8 +109,9 @@ fun LumiaCameraScreen(
                 HudMetric("SHUTTER", formatShutter(plan.frameExposureSec))
                 HudMetric("ISO", "${plan.targetIso}")
                 HudMetric("SAMPLES", "${plan.frameCount}x")
-                HudMetric("TOTAL", "${"%.1f".format(plan.totalExposureSec)}s")
-                HudMetric("LIFT", "+${"%.1f".format(plan.evLiftStops)} EV")
+                HudMetric("TOTAL", "${"%.2f".format(plan.totalExposureSec)}s")
+                val evPrefix = if (plan.evLiftStops >= 0) "+" else ""
+                HudMetric("LIFT", "$evPrefix${"%.1f".format(plan.evLiftStops)} EV")
                 HudMetric("SNR+", "+${"%.1f".format(plan.snrGainDb)}dB")
             }
         }
@@ -108,7 +122,7 @@ fun LumiaCameraScreen(
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
                 .background(MetroSurface)
-                .padding(horizontal = 20.dp, vertical = 16.dp),
+                .padding(horizontal = 18.dp, vertical = 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             if (isCapturing || statusText.isNotEmpty()) {
@@ -129,9 +143,96 @@ fun LumiaCameraScreen(
                             .height(3.dp)
                     )
                 }
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(8.dp))
             }
 
+            // AUTO PILOT / MANUAL mode switch row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ModeChip(
+                    label = "AUTO PILOT",
+                    active = !manual.enabled,
+                    activeColor = LumiaCyan,
+                    modifier = Modifier.weight(1f),
+                    onClick = { onManualChange(manual.copy(enabled = false)) }
+                )
+                ModeChip(
+                    label = "MANUAL",
+                    active = manual.enabled,
+                    activeColor = LumiaAmber,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        onManualChange(
+                            manual.copy(
+                                enabled = true,
+                                shutterSec = if (!manual.enabled) plan.frameExposureSec else manual.shutterSec,
+                                iso = if (!manual.enabled) plan.targetIso else manual.iso,
+                                frameCount = if (!manual.enabled) plan.frameCount else manual.frameCount,
+                                evLiftStops = if (!manual.enabled) plan.evLiftStops else manual.evLiftStops
+                            )
+                        )
+                    }
+                )
+            }
+
+            // Expandable Full Manual Sliders
+            AnimatedVisibility(visible = manual.enabled) {
+                val minSec = (capabilities.minExposureNs / 1_000_000_000.0).coerceAtLeast(1.0 / 16000.0)
+                val maxSec = (capabilities.maxExposureNs / 1_000_000_000.0).coerceAtLeast(minSec * 2)
+                val shutterPos = (ln(manual.shutterSec.coerceIn(minSec, maxSec) / minSec) /
+                        ln(maxSec / minSec)).toFloat().coerceIn(0f, 1f)
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                ) {
+                    CompactSlider(
+                        label = "SHUTTER",
+                        valueText = formatShutter(manual.shutterSec),
+                        value = shutterPos,
+                        onValueChange = { frac ->
+                            val newSec = minSec * (maxSec / minSec).pow(frac.toDouble())
+                            onManualChange(manual.copy(shutterSec = newSec))
+                        }
+                    )
+                    CompactSlider(
+                        label = "ISO",
+                        valueText = "${manual.iso}",
+                        value = ((manual.iso - capabilities.minIso).toFloat() /
+                                maxOf(1, capabilities.maxIso - capabilities.minIso)).coerceIn(0f, 1f),
+                        onValueChange = { frac ->
+                            val iso = (capabilities.minIso +
+                                    (capabilities.maxIso - capabilities.minIso) * frac).roundToInt()
+                            onManualChange(manual.copy(iso = iso))
+                        }
+                    )
+                    CompactSlider(
+                        label = "SAMPLES",
+                        valueText = "${manual.frameCount}x",
+                        value = (manual.frameCount - 1).toFloat() / 399f,
+                        onValueChange = { frac ->
+                            val n = (1 + frac * 399f).roundToInt().coerceIn(1, 400)
+                            onManualChange(manual.copy(frameCount = n))
+                        }
+                    )
+                    CompactSlider(
+                        label = "EV LIFT",
+                        valueText = "${if (manual.evLiftStops >= 0) "+" else ""}${"%.1f".format(manual.evLiftStops)}",
+                        value = ((manual.evLiftStops + 2.5) / 10.0).toFloat().coerceIn(0f, 1f),
+                        onValueChange = { frac ->
+                            val ev = -2.5 + frac * 10.0
+                            onManualChange(manual.copy(evLiftStops = ev))
+                        }
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // Realism <-> Dream slider (always available)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -145,7 +246,7 @@ fun LumiaCameraScreen(
                     letterSpacing = 1.sp
                 )
                 Text(
-                    text = dreamLabel(dreamFactor),
+                    text = dreamLabel(dreamFactor, plan.isDaylightScene),
                     color = MetroWhite,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Light
@@ -171,7 +272,7 @@ fun LumiaCameraScreen(
                 modifier = Modifier.fillMaxWidth()
             )
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -195,7 +296,6 @@ fun LumiaCameraScreen(
                     )
                 }
 
-                // Shutter button doubles as STOP & DEVELOP button during long bursts
                 Box(
                     modifier = Modifier
                         .size(72.dp)
@@ -242,6 +342,74 @@ fun LumiaCameraScreen(
 }
 
 @Composable
+private fun ModeChip(
+    label: String,
+    active: Boolean,
+    activeColor: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(2.dp))
+            .background(if (active) activeColor else Color.Transparent)
+            .border(1.dp, if (active) activeColor else MetroMuted, RoundedCornerShape(2.dp))
+            .clickable { onClick() }
+            .padding(vertical = 7.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            color = if (active) MetroBlack else MetroWhite,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.8.sp
+        )
+    }
+}
+
+@Composable
+private fun CompactSlider(
+    label: String,
+    valueText: String,
+    value: Float,
+    onValueChange: (Float) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            color = MetroMuted,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+            modifier = Modifier.width(62.dp)
+        )
+        Slider(
+            value = value,
+            onValueChange = onValueChange,
+            valueRange = 0f..1f,
+            colors = SliderDefaults.colors(
+                thumbColor = LumiaAmber,
+                activeTrackColor = LumiaAmber,
+                inactiveTrackColor = Color(0xFF333333)
+            ),
+            modifier = Modifier
+                .weight(1f)
+                .height(28.dp)
+        )
+        Text(
+            text = valueText,
+            color = MetroWhite,
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace,
+            modifier = Modifier.width(56.dp)
+        )
+    }
+}
+
+@Composable
 private fun HudMetric(label: String, value: String) {
     Column(horizontalAlignment = Alignment.Start) {
         Text(text = label, color = MetroMuted, fontSize = 9.sp, letterSpacing = 0.6.sp)
@@ -260,9 +428,17 @@ private fun formatShutter(sec: Double): String {
     else "1/${maxOf(1, (1.0 / sec).toInt())}s"
 }
 
-private fun dreamLabel(d: Float): String = when {
-    d < 0.25f -> "True Night (${(d * 100).toInt()}%)"
-    d < 0.55f -> "Twilight Lift (${(d * 100).toInt()}%)"
-    d < 0.85f -> "Moonlit Day (${(d * 100).toInt()}%)"
-    else -> "Sunny Dream (${(d * 100).toInt()}%)"
+private fun dreamLabel(d: Float, isDaylight: Boolean): String = if (isDaylight) {
+    when {
+        d < 0.25f -> "Natural Day (${(d * 100).toInt()}%)"
+        d < 0.65f -> "Crisp Film (${(d * 100).toInt()}%)"
+        else -> "Golden Glow (${(d * 100).toInt()}%)"
+    }
+} else {
+    when {
+        d < 0.25f -> "True Night (${(d * 100).toInt()}%)"
+        d < 0.55f -> "Twilight Lift (${(d * 100).toInt()}%)"
+        d < 0.85f -> "Moonlit Day (${(d * 100).toInt()}%)"
+        else -> "Sunny Dream (${(d * 100).toInt()}%)"
+    }
 }

@@ -8,9 +8,6 @@ import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
-/**
- * Result of stacking handheld JPEG frames.
- */
 data class StackResult(
     val finalBitmap: Bitmap,
     val linearRgb: FloatArray,
@@ -19,10 +16,6 @@ data class StackResult(
     val stackedFrameCount: Int
 )
 
-/**
- * Constant-memory streaming frame stacker capable of accumulating up to 400+ handheld frames
- * without buffering all raw JPEGs in RAM (prevents OOM crashes on mid-range phones).
- */
 class StreamingStacker(
     private val maxStackDim: Int = 1600
 ) {
@@ -114,7 +107,11 @@ class StreamingStacker(
         framesAccumulated++
     }
 
-    fun finalize(evLiftStops: Double, dreamFactor: Float): StackResult {
+    fun finalize(
+        evLiftStops: Double,
+        dreamFactor: Float,
+        isDaylightScene: Boolean = false
+    ): StackResult {
         val rgb = checkNotNull(sumRgb) { "No frames accumulated" }
         val wgtArr = checkNotNull(weightSum)
         val linearMaster = FloatArray(count * 3)
@@ -129,7 +126,8 @@ class StreamingStacker(
             w = width,
             h = height,
             evLiftStops = evLiftStops,
-            dream = dreamFactor.coerceIn(0f, 1f)
+            dream = dreamFactor.coerceIn(0f, 1f),
+            isDaylight = isDaylightScene
         )
         return StackResult(
             finalBitmap = outBitmap,
@@ -213,14 +211,25 @@ object ImageStacker {
         w: Int,
         h: Int,
         evLiftStops: Double,
-        dream: Float
+        dream: Float,
+        isDaylight: Boolean
     ): Bitmap {
         val count = w * h
-        val gain = 2.0.pow(evLiftStops * (0.55 + 0.45 * dream)).toFloat()
 
-        val rWb = 1.0f + 0.14f * dream
-        val gWb = 1.0f + 0.03f * dream
-        val bWb = 1.0f - 0.10f * dream
+        // In bright daylight avoid aggressive positive multiplier so skies never turn pure white
+        val effectiveLift = if (isDaylight && evLiftStops > 0.0) {
+            evLiftStops * (0.25 + 0.35 * dream)
+        } else if (evLiftStops <= 0.0) {
+            evLiftStops
+        } else {
+            evLiftStops * (0.55 + 0.45 * dream)
+        }
+        val gain = 2.0.pow(effectiveLift).toFloat()
+
+        // Warm golden daylight shift on Dream mode
+        val rWb = 1.0f + (if (isDaylight) 0.08f else 0.14f) * dream
+        val gWb = 1.0f + 0.02f * dream
+        val bWb = 1.0f - (if (isDaylight) 0.06f else 0.10f) * dream
 
         val stretchK = 1.5f + 5.5f * dream
         val normAsinh = asinh(stretchK)
@@ -231,20 +240,31 @@ object ImageStacker {
             var g = linear[i * 3 + 1] * gain * gWb
             var b = linear[i * 3 + 2] * gain * bWb
 
-            val rrReinhard = r / (1f + r)
-            val ggReinhard = g / (1f + g)
-            val bbReinhard = b / (1f + b)
+            if (isDaylight) {
+                // Filmic highlight-preserving curve for actual daylight (prevents blown-out white)
+                val rrDay = (r * 1.15f) / (1f + r * 1.15f)
+                val ggDay = (g * 1.15f) / (1f + g * 1.15f)
+                val bbDay = (b * 1.15f) / (1f + b * 1.15f)
+                r = r.coerceIn(0f, 1f) * (1f - dream * 0.5f) + rrDay * (dream * 0.5f)
+                g = g.coerceIn(0f, 1f) * (1f - dream * 0.5f) + ggDay * (dream * 0.5f)
+                b = b.coerceIn(0f, 1f) * (1f - dream * 0.5f) + bbDay * (dream * 0.5f)
+            } else {
+                // Night mode: blend Reinhard (realism) and asinh stretch (bright sunny dream)
+                val rrReinhard = r / (1f + r)
+                val ggReinhard = g / (1f + g)
+                val bbReinhard = b / (1f + b)
 
-            val rrAsinh = asinh(r * stretchK) / normAsinh
-            val ggAsinh = asinh(g * stretchK) / normAsinh
-            val bbAsinh = asinh(b * stretchK) / normAsinh
+                val rrAsinh = asinh(r * stretchK) / normAsinh
+                val ggAsinh = asinh(g * stretchK) / normAsinh
+                val bbAsinh = asinh(b * stretchK) / normAsinh
 
-            r = rrReinhard * (1f - dream) + rrAsinh * dream
-            g = ggReinhard * (1f - dream) + ggAsinh * dream
-            b = bbReinhard * (1f - dream) + bbAsinh * dream
+                r = rrReinhard * (1f - dream) + rrAsinh * dream
+                g = ggReinhard * (1f - dream) + ggAsinh * dream
+                b = bbReinhard * (1f - dream) + bbAsinh * dream
+            }
 
             val luma = 0.2126f * r + 0.7152f * g + 0.0722f * b
-            val sat = 1.0f + 0.25f * dream
+            val sat = 1.0f + (if (isDaylight) 0.16f else 0.25f) * dream
             r = (luma + (r - luma) * sat).coerceIn(0f, 1f)
             g = (luma + (g - luma) * sat).coerceIn(0f, 1f)
             b = (luma + (b - luma) * sat).coerceIn(0f, 1f)
@@ -254,8 +274,8 @@ object ImageStacker {
             developed[i * 3 + 2] = b
         }
 
-        if (dream > 0.3f) {
-            val glowMix = ((dream - 0.3f) / 0.7f) * 0.28f
+        if (dream > 0.35f) {
+            val glowMix = ((dream - 0.35f) / 0.65f) * (if (isDaylight) 0.18f else 0.28f)
             val copy = developed.copyOf()
             for (y in 1 until h - 1) {
                 for (x in 1 until w - 1) {
