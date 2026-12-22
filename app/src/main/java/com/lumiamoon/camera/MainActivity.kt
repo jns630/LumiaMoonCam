@@ -20,7 +20,7 @@ import androidx.lifecycle.lifecycleScope
 import com.lumiamoon.camera.camera.Camera2Controller
 import com.lumiamoon.camera.physics.ExposurePhysics
 import com.lumiamoon.camera.physics.ExposurePlan
-import com.lumiamoon.camera.processing.ImageStacker
+import com.lumiamoon.camera.processing.StreamingStacker
 import com.lumiamoon.camera.storage.MediaStorageHelper
 import com.lumiamoon.camera.ui.LumiaCameraScreen
 import kotlinx.coroutines.Dispatchers
@@ -32,7 +32,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var cameraController: Camera2Controller
 
     private var hasPermission = mutableStateOf(false)
-    private var dreamFactor = mutableStateOf(0.75f) // Default near "Moonlit Day"
+    private var dreamFactor = mutableStateOf(0.75f)
     private var saveFits = mutableStateOf(true)
     private var isCapturing = mutableStateOf(false)
     private var statusText = mutableStateOf("")
@@ -110,6 +110,10 @@ class MainActivity : ComponentActivity() {
                     onDreamChange = { dreamFactor.value = it },
                     onToggleFits = { saveFits.value = !saveFits.value },
                     onCaptureClick = { startStackedCapture(plan) },
+                    onCancelClick = {
+                        cameraController.requestCancelBurst()
+                        statusText.value = "Stopping burst & developing captured frames..."
+                    },
                     onPreviewReady = { tv -> cameraController.start(tv) }
                 )
             }
@@ -120,36 +124,38 @@ class MainActivity : ComponentActivity() {
         if (isCapturing.value) return
         isCapturing.value = true
         progress.value = 0f
-        statusText.value = "Capturing ${plan.frameCount} handheld frames..."
+        statusText.value = "${plan.captureModeLabel}: 0 / ${plan.frameCount} frames..."
 
         lifecycleScope.launch {
             try {
-                val frames = cameraController.captureBurst(
+                val stacker = StreamingStacker(maxStackDim = 1600)
+
+                val captured = cameraController.captureBurstStreaming(
                     frameCount = plan.frameCount,
                     targetExposureNs = plan.frameExposureNs,
                     targetIso = plan.targetIso
-                ) { done, total ->
+                ) { done, total, bytes ->
+                    withContext(Dispatchers.Default) {
+                        stacker.addFrame(bytes)
+                    }
                     runOnUiThread {
-                        progress.value = (done.toFloat() / total) * 0.55f
-                        statusText.value = "Frame $done / $total captured..."
+                        progress.value = (done.toFloat() / total) * 0.90f
+                        statusText.value = "${plan.captureModeLabel}: $done / $total stacked (tap stop to save)"
                     }
                 }
 
-                if (frames.isEmpty()) {
+                if (captured == 0 || stacker.framesAccumulated == 0) {
                     statusText.value = "Capture failed — try again."
                     isCapturing.value = false
                     return@launch
                 }
 
-                statusText.value = "Aligning & stacking linear master..."
+                statusText.value = "Developing ${stacker.framesAccumulated}x linear master..."
                 val result = withContext(Dispatchers.Default) {
-                    ImageStacker.stackJpegFrames(
-                        jpegBytesList = frames,
+                    stacker.finalize(
                         evLiftStops = plan.evLiftStops,
                         dreamFactor = dreamFactor.value
-                    ) { p ->
-                        runOnUiThread { progress.value = 0.55f + p * 0.40f }
-                    }
+                    )
                 }
 
                 withContext(Dispatchers.IO) {
@@ -161,7 +167,7 @@ class MainActivity : ComponentActivity() {
                             height = result.height,
                             linearRgb = result.linearRgb,
                             exposureSecPerFrame = plan.frameExposureSec,
-                            frameCount = frames.size,
+                            frameCount = result.stackedFrameCount,
                             iso = plan.targetIso,
                             dreamFactor = dreamFactor.value
                         )
@@ -171,9 +177,9 @@ class MainActivity : ComponentActivity() {
                 lastThumbnail.value = result.finalBitmap
                 progress.value = 1f
                 statusText.value = if (saveFits.value) {
-                    "Saved JPG + FITS (${frames.size}x stack)"
+                    "Saved JPG + FITS (${result.stackedFrameCount}x stack)"
                 } else {
-                    "Saved JPG (${frames.size}x stack)"
+                    "Saved JPG (${result.stackedFrameCount}x stack)"
                 }
             } catch (e: Exception) {
                 statusText.value = "Error: ${e.message}"

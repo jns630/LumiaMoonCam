@@ -45,6 +45,7 @@ fun LumiaCameraScreen(
     onDreamChange: (Float) -> Unit,
     onToggleFits: () -> Unit,
     onCaptureClick: () -> Unit,
+    onCancelClick: () -> Unit,
     onPreviewReady: (TextureView) -> Unit
 ) {
     Box(
@@ -52,7 +53,6 @@ fun LumiaCameraScreen(
             .fillMaxSize()
             .background(MetroBlack)
     ) {
-        // Full-bleed Camera2 Preview
         AndroidView(
             factory = { ctx ->
                 TextureView(ctx).also(onPreviewReady)
@@ -60,7 +60,7 @@ fun LumiaCameraScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        // Minimalist Lumia Metro Telemetry Strip (top)
+        // Top Metro Telemetry Strip
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -81,9 +81,10 @@ fun LumiaCameraScreen(
                     letterSpacing = 1.2.sp
                 )
                 Text(
-                    text = "1/3 MAX SHUTTER",
-                    color = MetroMuted,
+                    text = plan.captureModeLabel,
+                    color = if (plan.captureModeLabel == "FAST BURST") LumiaAmber else MetroMuted,
                     fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace
                 )
             }
@@ -101,7 +102,7 @@ fun LumiaCameraScreen(
             }
         }
 
-        // Bottom Controls: Realism <-> Dream Slider + Lumia Shutter Bar
+        // Bottom Controls
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -131,7 +132,6 @@ fun LumiaCameraScreen(
                 Spacer(modifier = Modifier.height(10.dp))
             }
 
-            // Realism <-> Dream Mode Label
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -173,13 +173,11 @@ fun LumiaCameraScreen(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Iconic minimal bottom row: FITS toggle | Lumia Shutter | Last Photo Thumbnail
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // FITS export toggle chip
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(2.dp))
@@ -197,7 +195,7 @@ fun LumiaCameraScreen(
                     )
                 }
 
-                // Classic Lumia Round Shutter Button
+                // Shutter button doubles as STOP & DEVELOP button during long bursts
                 Box(
                     modifier = Modifier
                         .size(72.dp)
@@ -206,10 +204,20 @@ fun LumiaCameraScreen(
                         .padding(6.dp)
                         .clip(CircleShape)
                         .background(if (isCapturing) LumiaAmber else MetroWhite)
-                        .clickable(enabled = !isCapturing) { onCaptureClick() }
-                )
+                        .clickable {
+                            if (isCapturing) onCancelClick() else onCaptureClick()
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (isCapturing) {
+                        Box(
+                            modifier = Modifier
+                                .size(22.dp)
+                                .background(MetroBlack, RoundedCornerShape(3.dp))
+                        )
+                    }
+                }
 
-                // Last stacked shot thumbnail
                 Box(
                     modifier = Modifier
                         .size(52.dp)

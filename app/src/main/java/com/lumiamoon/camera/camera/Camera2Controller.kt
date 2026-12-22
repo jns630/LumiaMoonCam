@@ -19,8 +19,8 @@ import kotlin.math.abs
 
 /**
  * Manages Android Camera2 API preview, hardware capability querying,
- * live AE metering telemetry, and handheld burst capture (supporting both
- * FULL/LEVEL_3 manual exposure and LIMITED/LEGACY EV-boost fallback).
+ * live AE metering telemetry, and constant-memory streaming burst capture
+ * supporting up to 400 sharp handheld samples.
  */
 class Camera2Controller(
     private val context: Context,
@@ -33,6 +33,9 @@ class Camera2Controller(
     private var imageReader: ImageReader? = null
     private var bgThread: HandlerThread? = null
     private var bgHandler: Handler? = null
+
+    @Volatile
+    private var cancelBurstFlag = false
 
     var capabilities: SensorCapabilities = SensorCapabilities(
         minExposureNs = 100_000L,
@@ -49,6 +52,10 @@ class Camera2Controller(
 
     private var lastFrameDeferred: CompletableDeferred<ByteArray>? = null
     private var frameCountTick = 0
+
+    fun requestCancelBurst() {
+        cancelBurstFlag = true
+    }
 
     fun start(textureView: TextureView) {
         bgThread = HandlerThread("LumiaMoonCamBg").apply { start() }
@@ -117,7 +124,7 @@ class Camera2Controller(
         val chars = manager.getCameraCharacteristics(id)
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
-        val chosenJpeg = chooseReasonableSize(jpegSizes, targetMax = 1920)
+        val chosenJpeg = chooseReasonableSize(jpegSizes, targetMax = 1600)
 
         imageReader = ImageReader.newInstance(
             chosenJpeg.width,
@@ -178,8 +185,7 @@ class Camera2Controller(
                             if (frameCountTick % 8 != 0) return
                             val exp = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 33_000_000L
                             val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 400
-                            // Proxy median luma when hardware histogram isn't exposed
-                            val approxLuma = (0.18 * (10_000_000.0 / maxOf(exp, 1_000_000L))).coerceIn(0.01, 0.35)
+                            val approxLuma = (0.18 * (10_000_000.0 / maxOf(exp, 1_000_000L))).coerceIn(0.008, 0.35)
                             onTelemetry(exp, iso, approxLuma)
                         }
                     }, bgHandler)
@@ -191,27 +197,30 @@ class Camera2Controller(
     }
 
     /**
-     * Captures N handheld JPEG frames using ~1/3 max shutter speed (on manual Camera2 phones)
-     * or max positive AE compensation (on LIMITED/LEGACY phones).
+     * Streams up to 400 handheld frames one-by-one into [onFrameBytes] so RAM usage stays constant.
+     * Can be stopped cleanly mid-burst via [requestCancelBurst].
      */
-    suspend fun captureBurst(
+    suspend fun captureBurstStreaming(
         frameCount: Int,
         targetExposureNs: Long,
         targetIso: Int,
-        onFrameCaptured: (Int, Int) -> Unit
-    ): List<ByteArray> = withContext(Dispatchers.IO) {
-        val camera = cameraDevice ?: return@withContext emptyList()
-        val session = captureSession ?: return@withContext emptyList()
-        val targetSurface = imageReader?.surface ?: return@withContext emptyList()
+        onFrameBytes: suspend (done: Int, total: Int, bytes: ByteArray) -> Unit
+    ): Int = withContext(Dispatchers.IO) {
+        val camera = cameraDevice ?: return@withContext 0
+        val session = captureSession ?: return@withContext 0
+        val targetSurface = imageReader?.surface ?: return@withContext 0
 
-        val frames = mutableListOf<ByteArray>()
+        cancelBurstFlag = false
+        var captured = 0
+
         for (i in 0 until frameCount) {
+            if (cancelBurstFlag) break
             val deferred = CompletableDeferred<ByteArray>()
             lastFrameDeferred = deferred
 
             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(targetSurface)
-                set(CaptureRequest.JPEG_QUALITY, 95.toByte())
+                set(CaptureRequest.JPEG_QUALITY, 94.toByte())
                 set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
                 set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
                 if (capabilities.hasOis) {
@@ -232,10 +241,10 @@ class Camera2Controller(
 
             session.capture(builder.build(), null, bgHandler)
             val bytes = deferred.await()
-            frames.add(bytes)
-            onFrameCaptured(i + 1, frameCount)
+            captured++
+            onFrameBytes(captured, frameCount, bytes)
         }
-        frames
+        captured
     }
 
     private fun chooseReasonableSize(sizes: List<Size>, targetMax: Int): Size {
@@ -247,6 +256,7 @@ class Camera2Controller(
     }
 
     fun release() {
+        cancelBurstFlag = true
         captureSession?.close()
         captureSession = null
         cameraDevice?.close()
