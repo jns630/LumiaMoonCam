@@ -88,7 +88,7 @@ class Camera2Controller(
             )
 
             val hwLabel = when (hwLevel) {
-                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEVEL_3 -> "LEVEL_3"
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
                 CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "FULL"
                 CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
                 else -> "LEGACY"
@@ -116,7 +116,7 @@ class Camera2Controller(
         val id = cameraId ?: return
         val chars = manager.getCameraCharacteristics(id)
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG).orEmpty()
+        val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
         val chosenJpeg = chooseReasonableSize(jpegSizes, targetMax = 1920)
 
         imageReader = ImageReader.newInstance(
