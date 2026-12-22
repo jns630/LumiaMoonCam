@@ -212,9 +212,9 @@ fun LumiaCameraScreen(
                     CompactSlider(
                         label = "SAMPLES",
                         valueText = "${manual.frameCount}x",
-                        value = (manual.frameCount - 1).toFloat() / 399f,
+                        value = (ln(manual.frameCount.coerceIn(1, 10_000).toDouble()) / ln(10_000.0)).toFloat().coerceIn(0f, 1f),
                         onValueChange = { frac ->
-                            val n = (1 + frac * 399f).roundToInt().coerceIn(1, 400)
+                            val n = (10_000.0.pow(frac.toDouble())).roundToInt().coerceIn(1, 10_000)
                             onManualChange(manual.copy(frameCount = n))
                         }
                     )

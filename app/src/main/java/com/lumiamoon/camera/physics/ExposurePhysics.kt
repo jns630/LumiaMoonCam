@@ -64,7 +64,8 @@ object ExposurePhysics {
     private const val SNR_GOAL_REALISM = 22.0
     private const val SNR_GOAL_DREAM = 38.0
 
-    const val MAX_HANDHELD_SAMPLES = 400
+    const val MAX_AUTO_SAMPLES = 400
+    const val MAX_MANUAL_SAMPLES = 10_000
     const val MIN_HANDHELD_SAMPLES = 1
 
     fun estimateSceneEv100(
@@ -107,7 +108,7 @@ object ExposurePhysics {
             val frameSec = manual.shutterSec.coerceIn(safeMinSec, maxDevSec.coerceAtLeast(safeMinSec))
             val frameNs = (frameSec * 1_000_000_000.0).toLong()
             val iso = manual.iso.coerceIn(caps.minIso, caps.maxIso)
-            val n = manual.frameCount.coerceIn(MIN_HANDHELD_SAMPLES, MAX_HANDHELD_SAMPLES)
+            val n = manual.frameCount.coerceIn(MIN_HANDHELD_SAMPLES, MAX_MANUAL_SAMPLES)
             val evLift = manual.evLiftStops.coerceIn(-2.5, 7.5)
 
             val shutterGainStops = log2(max(frameSec, 1e-6) / max(measuredExposureNs / 1e9, 1e-6))
@@ -199,7 +200,7 @@ object ExposurePhysics {
                 val snr1 = signalE / sqrt(signalE + readNoiseE * readNoiseE)
                 val snrGoal = lerp(SNR_GOAL_REALISM, SNR_GOAL_DREAM, d.toDouble())
                 val rawN = ceil((snrGoal / max(snr1, 0.15)).pow(2.0) * 1.12).toInt()
-                frameCount = rawN.coerceIn(4, MAX_HANDHELD_SAMPLES)
+                frameCount = rawN.coerceIn(4, MAX_AUTO_SAMPLES)
             }
 
             // 4. Classic Lumia 1/3 Max Shutter Low-Light Mode
