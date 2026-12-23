@@ -52,6 +52,7 @@ fun LumiaCameraScreen(
     dreamFactor: Float,
     manual: ManualSettings,
     saveFits: Boolean,
+    astroMode: Boolean,
     isCapturing: Boolean,
     statusText: String,
     progress: Float,
@@ -59,6 +60,7 @@ fun LumiaCameraScreen(
     onDreamChange: (Float) -> Unit,
     onManualChange: (ManualSettings) -> Unit,
     onToggleFits: () -> Unit,
+    onToggleAstro: () -> Unit,
     onCaptureClick: () -> Unit,
     onCancelClick: () -> Unit,
     onTapToFocus: (Float, Float) -> Unit,
@@ -286,7 +288,7 @@ fun LumiaCameraScreen(
                     letterSpacing = 1.sp
                 )
                 Text(
-                    text = dreamLabel(dreamFactor, plan.isDaylightScene),
+                    text = dreamLabel(dreamFactor, plan.isDaylightScene, astroMode),
                     color = MetroWhite,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Light
@@ -319,21 +321,39 @@ fun LumiaCameraScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(if (saveFits) LumiaCyan else Color.Transparent)
-                        .border(1.dp, if (saveFits) LumiaCyan else MetroMuted, RoundedCornerShape(2.dp))
-                        .clickable { onToggleFits() }
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                ) {
-                    Text(
-                        text = if (saveFits) "FITS ON" else "JPG ONLY",
-                        color = MetroWhite,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.8.sp
-                    )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(if (astroMode) LumiaAmber else Color.Transparent)
+                            .border(1.dp, if (astroMode) LumiaAmber else MetroMuted, RoundedCornerShape(2.dp))
+                            .clickable { onToggleAstro() }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = if (astroMode) "ASTRO ON" else "ASTRO OFF",
+                            color = if (astroMode) MetroBlack else MetroWhite,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.6.sp
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(if (saveFits) LumiaCyan else Color.Transparent)
+                            .border(1.dp, if (saveFits) LumiaCyan else MetroMuted, RoundedCornerShape(2.dp))
+                            .clickable { onToggleFits() }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = if (saveFits) "FITS ON" else "JPG ONLY",
+                            color = MetroWhite,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.6.sp
+                        )
+                    }
                 }
 
                 Box(
@@ -469,7 +489,13 @@ private fun formatShutter(sec: Double): String {
     else "1/${maxOf(1, (1.0 / sec).toInt())}s"
 }
 
-private fun dreamLabel(d: Float, isDaylight: Boolean): String = if (isDaylight) {
+private fun dreamLabel(d: Float, isDaylight: Boolean, astro: Boolean): String = if (astro) {
+    when {
+        d < 0.25f -> "True Sky (${(d * 100).toInt()}%)"
+        d < 0.60f -> "Deep Nebula (${(d * 100).toInt()}%)"
+        else -> "Hubble / JWST (${(d * 100).toInt()}%)"
+    }
+} else if (isDaylight) {
     when {
         d < 0.25f -> "Natural Day (${(d * 100).toInt()}%)"
         d < 0.65f -> "Crisp Film (${(d * 100).toInt()}%)"

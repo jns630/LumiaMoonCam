@@ -41,6 +41,7 @@ class MainActivity : ComponentActivity() {
     private var dreamFactor = mutableStateOf(0.75f)
     private var manualSettings = mutableStateOf(ManualSettings(enabled = false))
     private var saveFits = mutableStateOf(true)
+    private var astroMode = mutableStateOf(false)
     private var isCapturing = mutableStateOf(false)
     private var statusText = mutableStateOf("")
     private var progress = mutableStateOf(0f)
@@ -130,6 +131,7 @@ class MainActivity : ComponentActivity() {
                     dreamFactor = dreamFactor.value,
                     manual = manualSettings.value,
                     saveFits = saveFits.value,
+                    astroMode = astroMode.value,
                     isCapturing = isCapturing.value,
                     statusText = statusText.value,
                     progress = progress.value,
@@ -137,6 +139,7 @@ class MainActivity : ComponentActivity() {
                     onDreamChange = { dreamFactor.value = it },
                     onManualChange = { manualSettings.value = it },
                     onToggleFits = { saveFits.value = !saveFits.value },
+                    onToggleAstro = { astroMode.value = !astroMode.value },
                     onCaptureClick = { startStackedCapture(plan) },
                     onCancelClick = {
                         cameraController.requestCancelBurst()
@@ -224,6 +227,7 @@ class MainActivity : ComponentActivity() {
                         evLiftStops = plan.evLiftStops,
                         dreamFactor = dreamFactor.value,
                         isDaylightScene = plan.isDaylightScene && !manualSettings.value.enabled,
+                        astroMode = astroMode.value,
                         rotationDegrees = cameraController.capabilities.sensorOrientation
                     )
                 }
@@ -248,10 +252,11 @@ class MainActivity : ComponentActivity() {
                 lastThumbnail.value = result.finalBitmap
                 lastSavedUri.value = savedUri
                 progress.value = 1f
+                val tag = if (astroMode.value) "ASTRO " else ""
                 statusText.value = if (saveFits.value) {
-                    "Saved JPG + FITS (${result.stackedFrameCount}x)"
+                    "Saved ${tag}JPG + FITS (${result.stackedFrameCount}x)"
                 } else {
-                    "Saved JPG (${result.stackedFrameCount}x)"
+                    "Saved ${tag}JPG (${result.stackedFrameCount}x)"
                 }
             } catch (e: Exception) {
                 statusText.value = "Error: ${e.message}"

@@ -5,6 +5,7 @@ import android.graphics.Matrix
 import kotlin.math.abs
 import kotlin.math.asinh
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
@@ -17,11 +18,14 @@ data class StackResult(
 )
 
 /**
- * High-speed LUT-accelerated constant-memory YUV_420_888 streaming stacker.
- * - Precomputed sRGB<->Linear lookup tables (10–15x faster than pow() per pixel)
- * - Bounds-safe U/V stride indexing (eliminates IndexOutOfBounds crashes on Qualcomm/MTK HALs)
- * - Chroma noise smoothing in shadows + sharpness-aware outlier rejection
- * - Upright sensor orientation rotation for saved JPEGs & thumbnails
+ * High-speed LUT-accelerated constant-memory YUV_420_888 streaming stacker
+ * with calibration-free ASTRO (Hubble / JWST-style) post-processing:
+ * - No bias / dark / flat frames required
+ * - 2D grid background extraction (replaces flat/gradient calibration)
+ * - Auto background neutralization (removes orange/green light pollution)
+ * - Hot-pixel suppression (replaces dark-frame subtraction)
+ * - Adaptive asinh + MTF deep-sky stretch
+ * - Optional Hubble/JWST palette grading, micro-contrast clarity & subtle star spikes in Dream mode
  */
 class StreamingStacker {
     var width: Int = 0
@@ -155,6 +159,7 @@ class StreamingStacker {
         evLiftStops: Double,
         dreamFactor: Float,
         isDaylightScene: Boolean = false,
+        astroMode: Boolean = false,
         rotationDegrees: Int = 0
     ): StackResult {
         val rgb = checkNotNull(sumRgb) { "No frames accumulated" }
@@ -167,14 +172,25 @@ class StreamingStacker {
             linearMaster[i3 + 1] = rgb[i3 + 1] * inv
             linearMaster[i3 + 2] = rgb[i3 + 2] * inv
         }
-        val rawBitmap = ImageStacker.developMaster(
-            linear = linearMaster,
-            w = width,
-            h = height,
-            evLiftStops = evLiftStops,
-            dream = dreamFactor.coerceIn(0f, 1f),
-            isDaylight = isDaylightScene
-        )
+
+        val rawBitmap = if (astroMode) {
+            ImageStacker.developAstroMaster(
+                linear = linearMaster,
+                w = width,
+                h = height,
+                dream = dreamFactor.coerceIn(0f, 1f)
+            )
+        } else {
+            ImageStacker.developMaster(
+                linear = linearMaster,
+                w = width,
+                h = height,
+                evLiftStops = evLiftStops,
+                dream = dreamFactor.coerceIn(0f, 1f),
+                isDaylight = isDaylightScene
+            )
+        }
+
         val uprightBitmap = if (rotationDegrees % 360 != 0) {
             val m = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
             val rotated = Bitmap.createBitmap(rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, m, true)
@@ -242,6 +258,201 @@ object ImageStacker {
         ((i.toFloat() / (LIN_LUT_SIZE - 1)).pow(1f / 2.2f) * 255f).roundToInt().coerceIn(0, 255)
     }
 
+    /**
+     * Calibration-free Astrophotography Pipeline (no bias / dark / flat needed):
+     * 1) Hot-pixel suppression (replaces dark frames)
+     * 2) 8x8 tile bilinear sky-background extraction (replaces flat frames & removes light pollution)
+     * 3) Per-channel background neutralization (velvet dark neutral sky)
+     * 4) Adaptive Midtones Transfer Function (MTF) + asinh deep-sky stretch
+     * 5) Hubble/JWST-inspired color separation & micro-contrast + subtle diffraction spikes on bright stars
+     */
+    internal fun developAstroMaster(
+        linear: FloatArray,
+        w: Int,
+        h: Int,
+        dream: Float
+    ): Bitmap {
+        val count = w * h
+        val work = linear.copyOf()
+
+        // Step 1: Hot-pixel killer (replaces dark frames)
+        for (y in 1 until h - 1) {
+            for (x in 1 until w - 1) {
+                val i3 = (y * w + x) * 3
+                val cL = 0.2126f * work[i3] + 0.7152f * work[i3 + 1] + 0.0722f * work[i3 + 2]
+                val n1 = ((y - 1) * w + x) * 3
+                val n2 = ((y + 1) * w + x) * 3
+                val n3 = (y * w + (x - 1)) * 3
+                val n4 = (y * w + (x + 1)) * 3
+                val avgR = (work[n1] + work[n2] + work[n3] + work[n4]) * 0.25f
+                val avgG = (work[n1 + 1] + work[n2 + 1] + work[n3 + 1] + work[n4 + 1]) * 0.25f
+                val avgB = (work[n1 + 2] + work[n2 + 2] + work[n3 + 2] + work[n4 + 2]) * 0.25f
+                val avgL = 0.2126f * avgR + 0.7152f * avgG + 0.0722f * avgB
+                if (cL > avgL + 0.28f && avgL < 0.15f) {
+                    work[i3] = avgR
+                    work[i3 + 1] = avgG
+                    work[i3 + 2] = avgB
+                }
+            }
+        }
+
+        // Step 2: Calibration-free Automatic Background Extraction (8x8 low-percentile grid)
+        val gridX = 8
+        val gridY = 8
+        val bgR = Array(gridY) { FloatArray(gridX) }
+        val bgG = Array(gridY) { FloatArray(gridX) }
+        val bgB = Array(gridY) { FloatArray(gridX) }
+
+        val tileW = max(1, w / gridX)
+        val tileH = max(1, h / gridY)
+        val sampleR = ArrayList<Float>(128)
+        val sampleG = ArrayList<Float>(128)
+        val sampleB = ArrayList<Float>(128)
+
+        for (gy in 0 until gridY) {
+            val y0 = gy * tileH
+            val y1 = min(h, y0 + tileH)
+            for (gx in 0 until gridX) {
+                val x0 = gx * tileW
+                val x1 = min(w, x0 + tileW)
+                sampleR.clear(); sampleG.clear(); sampleB.clear()
+                val step = max(1, min(tileW, tileH) / 10)
+                var yy = y0
+                while (yy < y1) {
+                    var xx = x0
+                    while (xx < x1) {
+                        val idx = (yy * w + xx) * 3
+                        sampleR.add(work[idx])
+                        sampleG.add(work[idx + 1])
+                        sampleB.add(work[idx + 2])
+                        xx += step
+                    }
+                    yy += step
+                }
+                if (sampleR.isNotEmpty()) {
+                    sampleR.sort(); sampleG.sort(); sampleB.sort()
+                    // 25th percentile safely avoids stars & bright nebulosity
+                    val pIdx = (sampleR.size * 0.25f).toInt().coerceIn(0, sampleR.size - 1)
+                    bgR[gy][gx] = sampleR[pIdx]
+                    bgG[gy][gx] = sampleG[pIdx]
+                    bgB[gy][gx] = sampleB[pIdx]
+                }
+            }
+        }
+
+        // Subtract smooth bilinear background model & neutralize sky to dark floor
+        val skyFloor = 0.015f
+        for (y in 0 until h) {
+            val fy = (y.toFloat() / max(1, h - 1)) * (gridY - 1)
+            val y0 = fy.toInt().coerceIn(0, gridY - 2)
+            val ty = fy - y0
+            for (x in 0 until w) {
+                val fx = (x.toFloat() / max(1, w - 1)) * (gridX - 1)
+                val x0 = fx.toInt().coerceIn(0, gridX - 2)
+                val tx = fx - x0
+
+                val estR = bilerp(bgR[y0][x0], bgR[y0][x0 + 1], bgR[y0 + 1][x0], bgR[y0 + 1][x0 + 1], tx, ty)
+                val estG = bilerp(bgG[y0][x0], bgG[y0][x0 + 1], bgG[y0 + 1][x0], bgG[y0 + 1][x0 + 1], tx, ty)
+                val estB = bilerp(bgB[y0][x0], bgB[y0][x0 + 1], bgB[y0 + 1][x0], bgB[y0 + 1][x0 + 1], tx, ty)
+
+                val i3 = (y * w + x) * 3
+                work[i3] = max(0f, work[i3] - estR * 0.92f + skyFloor)
+                work[i3 + 1] = max(0f, work[i3 + 1] - estG * 0.92f + skyFloor)
+                work[i3 + 2] = max(0f, work[i3 + 2] - estB * 0.92f + skyFloor)
+            }
+        }
+
+        // Step 3: Deep-Sky Adaptive asinh + MTF Stretch
+        val stretchFactor = 14f + 36f * dream
+        val asinhNorm = asinh(stretchFactor)
+        val mtfMidtone = 0.24f - 0.08f * dream // pulls faint nebula dust cleanly
+
+        val stretched = FloatArray(count * 3)
+        for (i in 0 until count) {
+            val i3 = i * 3
+            val r0 = max(0f, work[i3] - skyFloor * 0.85f)
+            val g0 = max(0f, work[i3 + 1] - skyFloor * 0.85f)
+            val b0 = max(0f, work[i3 + 2] - skyFloor * 0.85f)
+
+            val lum = 0.2126f * r0 + 0.7152f * g0 + 0.0722f * b0
+            if (lum > 1e-6f) {
+                val sAsinh = asinh(lum * stretchFactor) / asinhNorm
+                val sMtf = mtf(mtfMidtone, sAsinh)
+                val ratio = (sMtf / lum).coerceAtMost(85f)
+
+                var r = (r0 * ratio).coerceIn(0f, 1f)
+                var g = (g0 * ratio).coerceIn(0f, 1f)
+                var b = (b0 * ratio).coerceIn(0f, 1f)
+
+                // Step 4: Hubble / JWST-style harmonic color separation scaled by Dream slider
+                if (dream > 0.05f) {
+                    val shoMix = dream * 0.55f
+                    // Gentle gold/amber (Hα/SII) + deep cyan/cobalt (OIII) contrast
+                    val shoR = (r * 0.88f + g * 0.28f).coerceIn(0f, 1f)
+                    val shoG = (g * 0.86f + r * 0.10f + b * 0.12f).coerceIn(0f, 1f)
+                    val shoB = (b * 1.18f + g * 0.10f).coerceIn(0f, 1f)
+                    r = r * (1f - shoMix) + shoR * shoMix
+                    g = g * (1f - shoMix) + shoG * shoMix
+                    b = b * (1f - shoMix) + shoB * shoMix
+                }
+
+                // Rich astrophotography saturation boost
+                val lNew = 0.2126f * r + 0.7152f * g + 0.0722f * b
+                val sat = 1.15f + 0.48f * dream
+                stretched[i3] = (lNew + (r - lNew) * sat).coerceIn(0f, 1f)
+                stretched[i3 + 1] = (lNew + (g - lNew) * sat).coerceIn(0f, 1f)
+                stretched[i3 + 2] = (lNew + (b - lNew) * sat).coerceIn(0f, 1f)
+            }
+        }
+
+        // Step 5: Micro-contrast clarity (unsharp mask on faint structures) + chroma smoothing
+        val out = stretched.copyOf()
+        val clarity = 0.35f + 0.45f * dream
+        for (y in 1 until h - 1) {
+            for (x in 1 until w - 1) {
+                val idx = (y * w + x) * 3
+                var sr = 0f; var sg = 0f; var sb = 0f
+                for (ky in -1..1) {
+                    for (kx in -1..1) {
+                        val ni = ((y + ky) * w + (x + kx)) * 3
+                        sr += stretched[ni]
+                        sg += stretched[ni + 1]
+                        sb += stretched[ni + 2]
+                    }
+                }
+                sr /= 9f; sg /= 9f; sb /= 9f
+                val origL = 0.2126f * stretched[idx] + 0.7152f * stretched[idx + 1] + 0.0722f * stretched[idx + 2]
+                val blurL = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb
+                val sharpL = (origL + (origL - blurL) * clarity).coerceIn(0f, 1f)
+
+                // Smooth noisy color speckle while sharpening structure
+                out[idx] = (sharpL + (sr - blurL) * 0.75f + (stretched[idx] - origL) * 0.25f).coerceIn(0f, 1f)
+                out[idx + 1] = (sharpL + (sg - blurL) * 0.75f + (stretched[idx + 1] - origL) * 0.25f).coerceIn(0f, 1f)
+                out[idx + 2] = (sharpL + (sb - blurL) * 0.75f + (stretched[idx + 2] - origL) * 0.25f).coerceIn(0f, 1f)
+            }
+        }
+
+        // Step 6: Subtle JWST-inspired micro diffraction spikes on only the brightest stars (when dream > 0.35)
+        if (dream > 0.35f) {
+            val spikeStrength = ((dream - 0.35f) / 0.65f) * 0.42f
+            val spikeLen = max(8, min(w, h) / 48)
+            var starCount = 0
+            for (y in 2 until h - 2 step 2) {
+                for (x in 2 until w - 2 step 2) {
+                    if (starCount > 45) break
+                    val i3 = (y * w + x) * 3
+                    val lum = 0.2126f * out[i3] + 0.7152f * out[i3 + 1] + 0.0722f * out[i3 + 2]
+                    if (lum > 0.94f) {
+                        starCount++
+                        addStarSpikes(out, w, h, x, y, spikeLen, spikeStrength)
+                    }
+                }
+            }
+        }
+
+        return encodeLinearArrayToBitmap(out, w, h)
+    }
+
     internal fun developMaster(
         linear: FloatArray,
         w: Int,
@@ -304,7 +515,6 @@ object ImageStacker {
             developed[i3 + 2] = (luma + (b - luma) * sat).coerceIn(0f, 1f)
         }
 
-        // Fast 3x3 chroma noise reduction in low-light shots + gentle highlight bloom in Dream mode
         val glowMix = if (dream > 0.35f) ((dream - 0.35f) / 0.65f) * (if (isDaylight) 0.16f else 0.26f) else 0f
         if (!isDaylight || glowMix > 0f) {
             val copy = developed.copyOf()
@@ -327,7 +537,6 @@ object ImageStacker {
                     var b = copy[idx + 2]
 
                     if (!isDaylight) {
-                        // Preserve sharp luminance while smoothing noisy color speckle
                         val lOrig = 0.2126f * r + 0.7152f * g + 0.0722f * b
                         val lAvg = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb
                         r = lOrig + (sr - lAvg) * 0.65f + (r - lOrig) * 0.35f
@@ -348,16 +557,65 @@ object ImageStacker {
             }
         }
 
+        return encodeLinearArrayToBitmap(developed, w, h)
+    }
+
+    private fun encodeLinearArrayToBitmap(arr: FloatArray, w: Int, h: Int): Bitmap {
+        val count = w * h
         val pixels = IntArray(count)
         val scale = (LIN_LUT_SIZE - 1).toFloat()
         for (i in 0 until count) {
             val i3 = i * 3
-            val r = LINEAR_TO_SRGB[(developed[i3] * scale).toInt().coerceIn(0, LIN_LUT_SIZE - 1)]
-            val g = LINEAR_TO_SRGB[(developed[i3 + 1] * scale).toInt().coerceIn(0, LIN_LUT_SIZE - 1)]
-            val b = LINEAR_TO_SRGB[(developed[i3 + 2] * scale).toInt().coerceIn(0, LIN_LUT_SIZE - 1)]
+            val r = LINEAR_TO_SRGB[(arr[i3] * scale).toInt().coerceIn(0, LIN_LUT_SIZE - 1)]
+            val g = LINEAR_TO_SRGB[(arr[i3 + 1] * scale).toInt().coerceIn(0, LIN_LUT_SIZE - 1)]
+            val b = LINEAR_TO_SRGB[(arr[i3 + 2] * scale).toInt().coerceIn(0, LIN_LUT_SIZE - 1)]
             pixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
         }
-
         return Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    private fun bilerp(v00: Float, v10: Float, v01: Float, v11: Float, tx: Float, ty: Float): Float {
+        val a = v00 + (v10 - v00) * tx
+        val b = v01 + (v11 - v01) * tx
+        return a + (b - a) * ty
+    }
+
+    /**
+     * Standard PixInsight / Siril Midtones Transfer Function (MTF).
+     */
+    private fun mtf(m: Float, x: Float): Float {
+        if (x <= 0f) return 0f
+        if (x >= 1f) return 1f
+        val num = (m - 1f) * x
+        val den = (2f * m - 1f) * x - m
+        return if (abs(den) < 1e-6f) x else (num / den).coerceIn(0f, 1f)
+    }
+
+    private fun addStarSpikes(
+        buf: FloatArray,
+        w: Int,
+        h: Int,
+        cx: Int,
+        cy: Int,
+        len: Int,
+        strength: Float
+    ) {
+        // 4 cardinal + 2 diagonal subtle JWST-style rays
+        val dirs = arrayOf(
+            Pair(1f, 0f), Pair(-1f, 0f), Pair(0f, 1f), Pair(0f, -1f),
+            Pair(0.866f, 0.5f), Pair(-0.866f, -0.5f)
+        )
+        for ((dx, dy) in dirs) {
+            for (step in 1..len) {
+                val px = (cx + dx * step).roundToInt()
+                val py = (cy + dy * step).roundToInt()
+                if (px < 0 || px >= w || py < 0 || py >= h) break
+                val falloff = (1f - step.toFloat() / len).pow(2.0f) * strength
+                val idx = (py * w + px) * 3
+                buf[idx] = (buf[idx] + falloff * 0.92f).coerceIn(0f, 1f)
+                buf[idx + 1] = (buf[idx + 1] + falloff * 0.96f).coerceIn(0f, 1f)
+                buf[idx + 2] = (buf[idx + 2] + falloff * 1.05f).coerceIn(0f, 1f)
+            }
+        }
     }
 }
