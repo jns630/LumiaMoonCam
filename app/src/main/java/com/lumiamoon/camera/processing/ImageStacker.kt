@@ -374,8 +374,24 @@ object ImageStacker {
             }
         }
 
-        // Subtract smooth bilinear background model & neutralize sky to dark floor
-        val skyFloor = 0.015f
+        // Compute global neutral sky bias so light-pollution tint is removed evenly (zero rainbow bands!)
+        val allR = ArrayList<Float>(gridX * gridY)
+        val allG = ArrayList<Float>(gridX * gridY)
+        val allB = ArrayList<Float>(gridX * gridY)
+        for (gy in 0 until gridY) {
+            for (gx in 0 until gridX) {
+                allR.add(bgR[gy][gx]); allG.add(bgG[gy][gx]); allB.add(bgB[gy][gx])
+            }
+        }
+        allR.sort(); allG.sort(); allB.sort()
+        val gIdx = (allR.size * 0.35f).toInt().coerceIn(0, allR.size - 1)
+        val globalR = allR[gIdx]
+        val globalG = allG[gIdx]
+        val globalB = allB[gIdx]
+        val globalLum = max(1e-5f, 0.2126f * globalR + 0.7152f * globalG + 0.0722f * globalB)
+
+        // Subtract smooth luminance-locked gradient + neutral global offset (clean sky, natural star color)
+        val skyFloor = 0.012f
         for (y in 0 until h) {
             val fy = (y.toFloat() / max(1, h - 1)) * (gridY - 1)
             val y0 = fy.toInt().coerceIn(0, gridY - 2)
@@ -388,11 +404,14 @@ object ImageStacker {
                 val estR = bilerp(bgR[y0][x0], bgR[y0][x0 + 1], bgR[y0 + 1][x0], bgR[y0 + 1][x0 + 1], tx, ty)
                 val estG = bilerp(bgG[y0][x0], bgG[y0][x0 + 1], bgG[y0 + 1][x0], bgG[y0 + 1][x0 + 1], tx, ty)
                 val estB = bilerp(bgB[y0][x0], bgB[y0][x0 + 1], bgB[y0 + 1][x0], bgB[y0 + 1][x0 + 1], tx, ty)
+                val estLum = 0.2126f * estR + 0.7152f * estG + 0.0722f * estB
 
+                // Cap local gradient removal to prevent dark rings/halos around bright horizon objects
+                val gradSub = min(estLum * 0.85f, globalLum * 1.15f)
                 val i3 = (y * w + x) * 3
-                work[i3] = max(0f, work[i3] - estR * 0.92f + skyFloor)
-                work[i3 + 1] = max(0f, work[i3 + 1] - estG * 0.92f + skyFloor)
-                work[i3 + 2] = max(0f, work[i3 + 2] - estB * 0.92f + skyFloor)
+                work[i3] = max(0f, work[i3] - (globalR * 0.82f + (gradSub - globalLum * 0.82f).coerceAtLeast(0f)) + skyFloor)
+                work[i3 + 1] = max(0f, work[i3 + 1] - (globalG * 0.82f + (gradSub - globalLum * 0.82f).coerceAtLeast(0f)) + skyFloor)
+                work[i3 + 2] = max(0f, work[i3 + 2] - (globalB * 0.82f + (gradSub - globalLum * 0.82f).coerceAtLeast(0f)) + skyFloor)
             }
         }
 

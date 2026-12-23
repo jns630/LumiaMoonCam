@@ -39,7 +39,7 @@ class MainActivity : ComponentActivity() {
     private var textureViewRef: TextureView? = null
 
     private var hasPermission = mutableStateOf(false)
-    private var dreamFactor = mutableStateOf(0.75f)
+    private var dreamFactor = mutableStateOf(0.65f)
     private var manualSettings = mutableStateOf(ManualSettings(enabled = false))
     private var saveFits = mutableStateOf(true)
     private var astroMode = mutableStateOf(false)
