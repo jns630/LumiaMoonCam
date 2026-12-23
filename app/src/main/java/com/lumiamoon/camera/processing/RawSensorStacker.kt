@@ -195,7 +195,8 @@ class RawSensorStacker(
         isDaylightScene: Boolean = false,
         astroMode: Boolean = false,
         catVisionMode: Boolean = false,
-        rotationDegrees: Int = 0
+        rotationDegrees: Int = 0,
+        brightnessGain: Float = 1f
     ): StackResult {
         val rgb = checkNotNull(sumRgb) { "No RAW frames accumulated" }
         val wgtArr = checkNotNull(weightSum)
@@ -209,22 +210,23 @@ class RawSensorStacker(
         }
 
         val d = dreamFactor.coerceIn(0f, 1f)
+        val developInput = ImageStacker.applyLinearBrightnessBoost(linearMaster, brightnessGain)
         val rawBitmap = when {
             catVisionMode -> ImageStacker.developCatVisionMaster(
-                linear = linearMaster,
+                linear = developInput,
                 w = width,
                 h = height,
                 dream = d,
                 astroPreClean = astroMode
             )
             astroMode -> ImageStacker.developAstroMaster(
-                linear = linearMaster,
+                linear = developInput,
                 w = width,
                 h = height,
                 dream = d
             )
             else -> ImageStacker.developMaster(
-                linear = linearMaster,
+                linear = developInput,
                 w = width,
                 h = height,
                 evLiftStops = evLiftStops,

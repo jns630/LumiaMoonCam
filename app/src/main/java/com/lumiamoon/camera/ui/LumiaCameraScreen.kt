@@ -66,6 +66,7 @@ fun LumiaCameraScreen(
     manual: ManualSettings,
     saveFits: Boolean,
     useRaw16Bit: Boolean,
+    brightnessGain: Float,
     astroMode: Boolean,
     catVisionMode: Boolean,
     isCapturing: Boolean,
@@ -76,6 +77,7 @@ fun LumiaCameraScreen(
     onManualChange: (ManualSettings) -> Unit,
     onToggleFits: () -> Unit,
     onToggleRaw16Bit: () -> Unit,
+    onCycleBrightnessGain: () -> Unit,
     onToggleAstro: () -> Unit,
     onToggleCatVision: () -> Unit,
     onCaptureClick: () -> Unit,
@@ -180,7 +182,8 @@ fun LumiaCameraScreen(
                 HudMetric("SAMPLES", "${plan.frameCount}x", highlight = lastChanged == "SAMPLES")
                 HudMetric("TOTAL", "${"%.2f".format(plan.totalExposureSec)}s", highlight = lastChanged == "SHUTTER" || lastChanged == "SAMPLES")
                 val evPrefix = if (plan.evLiftStops >= 0) "+" else ""
-                HudMetric("LIFT", "$evPrefix${"%.1f".format(plan.evLiftStops)} EV", highlight = lastChanged == "EV" || lastChanged == "DREAM")
+                val liftLabel = if (brightnessGain > 1f) "${brightnessGain.toInt()}x" else "$evPrefix${"%.1f".format(plan.evLiftStops)} EV"
+                HudMetric("LIFT", liftLabel, highlight = lastChanged == "EV" || lastChanged == "DREAM" || brightnessGain > 1f)
                 HudMetric("SNR+", "+${"%.1f".format(plan.snrGainDb)}dB", highlight = lastChanged == "SAMPLES")
             }
             if (lastChanged.isNotEmpty()) {
@@ -441,21 +444,43 @@ fun LumiaCameraScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(if (catVisionMode) LumiaGreen else Color.Transparent)
-                            .border(1.dp, if (catVisionMode) LumiaGreen else MetroMuted, RoundedCornerShape(2.dp))
-                            .clickable { onToggleCatVision() }
-                            .padding(horizontal = 9.dp, vertical = 4.dp)
-                    ) {
-                        Text(
-                            text = if (catVisionMode) "CAT VISION" else "CAT OFF",
-                            color = if (catVisionMode) MetroBlack else MetroWhite,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.5.sp
-                        )
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(if (catVisionMode) LumiaGreen else Color.Transparent)
+                                .border(1.dp, if (catVisionMode) LumiaGreen else MetroMuted, RoundedCornerShape(2.dp))
+                                .clickable { onToggleCatVision() }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = if (catVisionMode) "CAT ON" else "CAT",
+                                color = if (catVisionMode) MetroBlack else MetroWhite,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.5.sp
+                            )
+                        }
+                        val gainColor = when {
+                            brightnessGain >= 10f -> AstroRed
+                            brightnessGain >= 2f -> LumiaAmber
+                            else -> MetroMuted
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(if (brightnessGain > 1f) gainColor else Color.Transparent)
+                                .border(1.dp, gainColor, RoundedCornerShape(2.dp))
+                                .clickable { onCycleBrightnessGain() }
+                                .padding(horizontal = 7.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "BOOST ${brightnessGain.toInt()}x",
+                                color = if (brightnessGain >= 2f && brightnessGain < 10f) MetroBlack else MetroWhite,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                     Box(
                         modifier = Modifier

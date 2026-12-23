@@ -45,6 +45,7 @@ class MainActivity : ComponentActivity() {
     private var manualSettings = mutableStateOf(ManualSettings(enabled = false))
     private var saveFits = mutableStateOf(true)
     private var useRaw16Bit = mutableStateOf(true)
+    private var brightnessGain = mutableStateOf(1f)
     private var astroMode = mutableStateOf(false)
     private var catVisionMode = mutableStateOf(false)
     private var isCapturing = mutableStateOf(false)
@@ -137,6 +138,7 @@ class MainActivity : ComponentActivity() {
                     manual = manualSettings.value,
                     saveFits = saveFits.value,
                     useRaw16Bit = useRaw16Bit.value,
+                    brightnessGain = brightnessGain.value,
                     astroMode = astroMode.value,
                     catVisionMode = catVisionMode.value,
                     isCapturing = isCapturing.value,
@@ -147,6 +149,15 @@ class MainActivity : ComponentActivity() {
                     onManualChange = { manualSettings.value = it },
                     onToggleFits = { saveFits.value = !saveFits.value },
                     onToggleRaw16Bit = { useRaw16Bit.value = !useRaw16Bit.value },
+                    onCycleBrightnessGain = {
+                        brightnessGain.value = when (brightnessGain.value) {
+                            1f -> 2f
+                            2f -> 4f
+                            4f -> 10f
+                            10f -> 20f
+                            else -> 1f
+                        }
+                    },
                     onToggleAstro = { astroMode.value = !astroMode.value },
                     onToggleCatVision = { catVisionMode.value = !catVisionMode.value },
                     onCaptureClick = { startStackedCapture(plan) },
@@ -232,7 +243,8 @@ class MainActivity : ComponentActivity() {
                             isDaylightScene = plan.isDaylightScene && !manualSettings.value.enabled,
                             astroMode = astroMode.value,
                             catVisionMode = catVisionMode.value,
-                            rotationDegrees = finalRotation
+                            rotationDegrees = finalRotation,
+                            brightnessGain = brightnessGain.value
                         )
                     }
                 } else {
@@ -279,7 +291,8 @@ class MainActivity : ComponentActivity() {
                             isDaylightScene = plan.isDaylightScene && !manualSettings.value.enabled,
                             astroMode = astroMode.value,
                             catVisionMode = catVisionMode.value,
-                            rotationDegrees = finalRotation
+                            rotationDegrees = finalRotation,
+                            brightnessGain = brightnessGain.value
                         )
                     }
                 }
@@ -304,7 +317,8 @@ class MainActivity : ComponentActivity() {
                 lastThumbnail.value = result.finalBitmap
                 lastSavedUri.value = savedUri
                 progress.value = 1f
-                val tag = (if (catVisionMode.value) "CAT " else "") + (if (astroMode.value) "ASTRO " else "")
+                val boostTag = if (brightnessGain.value > 1f) "${brightnessGain.value.toInt()}x " else ""
+                val tag = boostTag + (if (catVisionMode.value) "CAT " else "") + (if (astroMode.value) "ASTRO " else "")
                 statusText.value = if (saveFits.value) {
                     "Saved ${tag}JPG + FITS (${result.stackedFrameCount}x)"
                 } else {

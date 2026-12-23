@@ -161,7 +161,8 @@ class StreamingStacker {
         isDaylightScene: Boolean = false,
         astroMode: Boolean = false,
         catVisionMode: Boolean = false,
-        rotationDegrees: Int = 0
+        rotationDegrees: Int = 0,
+        brightnessGain: Float = 1f
     ): StackResult {
         val rgb = checkNotNull(sumRgb) { "No frames accumulated" }
         val wgtArr = checkNotNull(weightSum)
@@ -175,22 +176,23 @@ class StreamingStacker {
         }
 
         val d = dreamFactor.coerceIn(0f, 1f)
+        val developInput = ImageStacker.applyLinearBrightnessBoost(linearMaster, brightnessGain)
         val rawBitmap = when {
             catVisionMode -> ImageStacker.developCatVisionMaster(
-                linear = linearMaster,
+                linear = developInput,
                 w = width,
                 h = height,
                 dream = d,
                 astroPreClean = astroMode
             )
             astroMode -> ImageStacker.developAstroMaster(
-                linear = linearMaster,
+                linear = developInput,
                 w = width,
                 h = height,
                 dream = d
             )
             else -> ImageStacker.developMaster(
-                linear = linearMaster,
+                linear = developInput,
                 w = width,
                 h = height,
                 evLiftStops = evLiftStops,
@@ -259,6 +261,33 @@ object ImageStacker {
 
     internal val SRGB_TO_LINEAR = FloatArray(256) { i ->
         (i / 255f).pow(2.2f)
+    }
+
+    /**
+     * AstroCam-style linear brightness multiplier (1x, 2x, 4x, 10x, 20x).
+     * Scales luminance ratios directly so faint shadows get true Nx lift while
+     * preserving color ratios and softly rolling off bright stars/lights.
+     */
+    internal fun applyLinearBrightnessBoost(src: FloatArray, gain: Float): FloatArray {
+        val g = gain.coerceIn(1f, 32f)
+        if (g <= 1.01f) return src
+        val out = FloatArray(src.size)
+        var i = 0
+        while (i + 2 < src.size) {
+            val r = src[i]
+            val gr = src[i + 1]
+            val b = src[i + 2]
+            val lum = 0.2126f * r + 0.7152f * gr + 0.0722f * b
+            if (lum > 1e-6f) {
+                val boostedLum = (lum * g) / (1f + (lum * g) * 0.22f)
+                val ratio = (boostedLum / lum).coerceAtMost(g)
+                out[i] = (r * ratio).coerceIn(0f, 1f)
+                out[i + 1] = (gr * ratio).coerceIn(0f, 1f)
+                out[i + 2] = (b * ratio).coerceIn(0f, 1f)
+            }
+            i += 3
+        }
+        return out
     }
 
     private const val LIN_LUT_SIZE = 4096
