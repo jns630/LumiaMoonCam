@@ -130,28 +130,35 @@ class MainActivity : ComponentActivity() {
         if (isCapturing.value) return
         isCapturing.value = true
         progress.value = 0f
-        statusText.value = "${plan.captureModeLabel}: 0 / ${plan.frameCount} frames..."
+        statusText.value = "${plan.captureModeLabel}: starting video-rate burst..."
 
         lifecycleScope.launch {
             try {
-                val stacker = StreamingStacker(maxStackDim = 1600)
+                val stacker = StreamingStacker()
 
-                val captured = cameraController.captureBurstStreaming(
+                val captured = cameraController.captureVideoBurstStreaming(
                     frameCount = plan.frameCount,
                     targetExposureNs = plan.frameExposureNs,
                     targetIso = plan.targetIso,
                     isDaylightAuto = plan.isDaylightScene && !manualSettings.value.enabled,
                     isManual = manualSettings.value.enabled
-                ) { done, total, bytes ->
-                    withContext(Dispatchers.Default) {
-                        stacker.addFrame(bytes)
-                    }
+                ) { done, total, fps, frame ->
+                    stacker.addYuvFrame(
+                        yPlane = frame.y,
+                        uPlane = frame.u,
+                        vPlane = frame.v,
+                        w = frame.width,
+                        h = frame.height,
+                        yRowStride = frame.yRowStride,
+                        uvRowStride = frame.uvRowStride,
+                        uvPixelStride = frame.uvPixelStride
+                    )
                     runOnUiThread {
                         progress.value = (done.toFloat() / total) * 0.90f
                         statusText.value = if (total == 1) {
                             "Developing photo..."
                         } else {
-                            "${plan.captureModeLabel}: $done / $total stacked (tap stop to save)"
+                            "${plan.captureModeLabel}: $done/$total @ ${"%.1f".format(fps)} fps"
                         }
                     }
                 }
@@ -190,9 +197,9 @@ class MainActivity : ComponentActivity() {
                 lastThumbnail.value = result.finalBitmap
                 progress.value = 1f
                 statusText.value = if (saveFits.value) {
-                    "Saved JPG + FITS (${result.stackedFrameCount}x stack)"
+                    "Saved JPG + FITS (${result.stackedFrameCount}x video stack)"
                 } else {
-                    "Saved JPG (${result.stackedFrameCount}x stack)"
+                    "Saved JPG (${result.stackedFrameCount}x video stack)"
                 }
             } catch (e: Exception) {
                 statusText.value = "Error: ${e.message}"

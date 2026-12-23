@@ -8,6 +8,7 @@ import android.hardware.camera2.*
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Range
 import android.util.Size
 import android.view.Surface
 import android.view.TextureView
@@ -17,6 +18,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
+data class YuvFrameData(
+    val y: ByteArray,
+    val u: ByteArray,
+    val v: ByteArray,
+    val width: Int,
+    val height: Int,
+    val yRowStride: Int,
+    val uvRowStride: Int,
+    val uvPixelStride: Int
+)
+
+/**
+ * Video-rate Camera2 burst controller.
+ * Streams uncompressed YUV_420_888 frames using setRepeatingRequest (24–30+ fps,
+ * just like recording video) instead of slow TEMPLATE_STILL_CAPTURE JPEG calls.
+ */
 class Camera2Controller(
     private val context: Context,
     private val onTelemetry: (exposureNs: Long, iso: Int, luma01: Double) -> Unit
@@ -25,12 +42,24 @@ class Camera2Controller(
     private var cameraId: String? = null
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
-    private var imageReader: ImageReader? = null
+    private var previewSurface: Surface? = null
+    private var yuvReader: ImageReader? = null
     private var bgThread: HandlerThread? = null
     private var bgHandler: Handler? = null
 
+    private var targetFpsRange: Range<Int> = Range(24, 30)
+
     @Volatile
-    private var cancelBurstFlag = false
+    private var burstActive = false
+    @Volatile
+    private var burstTargetCount = 0
+    @Volatile
+    private var burstCapturedCount = 0
+    @Volatile
+    private var burstStartMs = 0L
+
+    private var burstCallback: ((done: Int, total: Int, fps: Double, frame: YuvFrameData) -> Unit)? = null
+    private var burstDoneDeferred: CompletableDeferred<Int>? = null
 
     var capabilities: SensorCapabilities = SensorCapabilities(
         minExposureNs = 100_000L,
@@ -45,11 +74,13 @@ class Camera2Controller(
     )
         private set
 
-    private var lastFrameDeferred: CompletableDeferred<ByteArray>? = null
     private var frameCountTick = 0
 
     fun requestCancelBurst() {
-        cancelBurstFlag = true
+        if (burstActive) {
+            burstActive = false
+            burstDoneDeferred?.complete(burstCapturedCount)
+        }
     }
 
     fun start(textureView: TextureView) {
@@ -84,6 +115,14 @@ class Camera2Controller(
             val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
             val hwLevel = chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
             val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
+            val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
+
+            // Pick best video-rate burst range (prefer 24–30 fps)
+            targetFpsRange = fpsRanges
+                .filter { it.upper >= 24 }
+                .minByOrNull { abs(it.lower - 24) + abs(it.upper - 30) }
+                ?: fpsRanges.lastOrNull()
+                ?: Range(15, 30)
 
             val manualSupported = caps.contains(
                 CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR
@@ -118,29 +157,64 @@ class Camera2Controller(
         val id = cameraId ?: return
         val chars = manager.getCameraCharacteristics(id)
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
-        val chosenJpeg = chooseReasonableSize(jpegSizes, targetMax = 1600)
+        val yuvSizes = map?.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
+        // 1280x720 hits reliable 24–30 fps stacking speed even on mid-range phones
+        val chosenYuv = chooseReasonableSize(yuvSizes, targetMax = 1280)
 
-        imageReader = ImageReader.newInstance(
-            chosenJpeg.width,
-            chosenJpeg.height,
-            ImageFormat.JPEG,
+        yuvReader = ImageReader.newInstance(
+            chosenYuv.width,
+            chosenYuv.height,
+            ImageFormat.YUV_420_888,
             4
         ).apply {
             setOnImageAvailableListener({ reader ->
                 val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
-                val buffer = img.planes[0].buffer
-                val bytes = ByteArray(buffer.remaining())
-                buffer.get(bytes)
-                img.close()
-                lastFrameDeferred?.complete(bytes)
+                try {
+                    if (!burstActive) return@setOnImageAvailableListener
+                    if (burstCapturedCount >= burstTargetCount) {
+                        burstActive = false
+                        burstDoneDeferred?.complete(burstCapturedCount)
+                        return@setOnImageAvailableListener
+                    }
+
+                    val yBuf = img.planes[0].buffer
+                    val uBuf = img.planes[1].buffer
+                    val vBuf = img.planes[2].buffer
+
+                    val yBytes = ByteArray(yBuf.remaining()).also { yBuf.get(it) }
+                    val uBytes = ByteArray(uBuf.remaining()).also { uBuf.get(it) }
+                    val vBytes = ByteArray(vBuf.remaining()).also { vBuf.get(it) }
+
+                    val frame = YuvFrameData(
+                        y = yBytes,
+                        u = uBytes,
+                        v = vBytes,
+                        width = img.width,
+                        height = img.height,
+                        yRowStride = img.planes[0].rowStride,
+                        uvRowStride = img.planes[1].rowStride,
+                        uvPixelStride = img.planes[1].pixelStride
+                    )
+
+                    burstCapturedCount++
+                    val elapsedSec = maxOf((System.currentTimeMillis() - burstStartMs) / 1000.0, 0.05)
+                    val fps = burstCapturedCount / elapsedSec
+                    burstCallback?.invoke(burstCapturedCount, burstTargetCount, fps, frame)
+
+                    if (burstCapturedCount >= burstTargetCount) {
+                        burstActive = false
+                        burstDoneDeferred?.complete(burstCapturedCount)
+                    }
+                } finally {
+                    img.close()
+                }
             }, bgHandler)
         }
 
         manager.openCamera(id, object : CameraDevice.StateCallback() {
             override fun onOpened(camera: CameraDevice) {
                 cameraDevice = camera
-                createPreviewSession(camera, textureView, chosenJpeg)
+                createPreviewSession(camera, textureView, chosenYuv)
             }
             override fun onDisconnected(camera: CameraDevice) {
                 camera.close()
@@ -153,39 +227,19 @@ class Camera2Controller(
         }, bgHandler)
     }
 
-    private fun createPreviewSession(camera: CameraDevice, textureView: TextureView, jpegSize: Size) {
+    private fun createPreviewSession(camera: CameraDevice, textureView: TextureView, yuvSize: Size) {
         val texture = textureView.surfaceTexture ?: return
-        texture.setDefaultBufferSize(minOf(jpegSize.width, 1280), minOf(jpegSize.height, 960))
-        val previewSurface = Surface(texture)
-        val captureSurface = imageReader!!.surface
+        texture.setDefaultBufferSize(yuvSize.width, yuvSize.height)
+        val pSurface = Surface(texture)
+        previewSurface = pSurface
+        val ySurface = yuvReader!!.surface
 
         camera.createCaptureSession(
-            listOf(previewSurface, captureSurface),
+            listOf(pSurface, ySurface),
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
                     captureSession = session
-                    val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                        addTarget(previewSurface)
-                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                    }.build()
-
-                    session.setRepeatingRequest(req, object : CameraCaptureSession.CaptureCallback() {
-                        override fun onCaptureCompleted(
-                            session: CameraCaptureSession,
-                            request: CaptureRequest,
-                            result: TotalCaptureResult
-                        ) {
-                            frameCountTick++
-                            if (frameCountTick % 8 != 0) return
-                            val exp = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 33_000_000L
-                            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 400
-                            // Better full-range daylight-to-night proxy luma
-                            val approxLuma = if (exp < 2_000_000L) 0.22
-                            else (0.18 * (10_000_000.0 / maxOf(exp, 1_000_000L))).coerceIn(0.008, 0.35)
-                            onTelemetry(exp, iso, approxLuma)
-                        }
-                    }, bgHandler)
+                    startPreviewRepeating()
                 }
                 override fun onConfigureFailed(session: CameraCaptureSession) {}
             },
@@ -193,54 +247,93 @@ class Camera2Controller(
         )
     }
 
-    suspend fun captureBurstStreaming(
+    private fun startPreviewRepeating() {
+        val camera = cameraDevice ?: return
+        val session = captureSession ?: return
+        val pSurface = previewSurface ?: return
+
+        val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+            addTarget(pSurface)
+            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, targetFpsRange)
+        }.build()
+
+        session.setRepeatingRequest(req, object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(
+                session: CameraCaptureSession,
+                request: CaptureRequest,
+                result: TotalCaptureResult
+            ) {
+                frameCountTick++
+                if (frameCountTick % 8 != 0) return
+                val exp = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 33_000_000L
+                val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 400
+                val approxLuma = if (exp < 2_000_000L) 0.22
+                else (0.18 * (10_000_000.0 / maxOf(exp, 1_000_000L))).coerceIn(0.008, 0.35)
+                onTelemetry(exp, iso, approxLuma)
+            }
+        }, bgHandler)
+    }
+
+    /**
+     * Streams frames at video rate (24–30+ fps) using setRepeatingRequest(TEMPLATE_RECORD)
+     * directly into the YUV_420_888 ImageReader until [frameCount] frames arrive or cancelled.
+     */
+    suspend fun captureVideoBurstStreaming(
         frameCount: Int,
         targetExposureNs: Long,
         targetIso: Int,
         isDaylightAuto: Boolean,
         isManual: Boolean,
-        onFrameBytes: suspend (done: Int, total: Int, bytes: ByteArray) -> Unit
+        onFrame: (done: Int, total: Int, fps: Double, frame: YuvFrameData) -> Unit
     ): Int = withContext(Dispatchers.IO) {
         val camera = cameraDevice ?: return@withContext 0
         val session = captureSession ?: return@withContext 0
-        val targetSurface = imageReader?.surface ?: return@withContext 0
+        val pSurface = previewSurface ?: return@withContext 0
+        val ySurface = yuvReader?.surface ?: return@withContext 0
 
-        cancelBurstFlag = false
-        var captured = 0
+        val deferred = CompletableDeferred<Int>()
+        burstDoneDeferred = deferred
+        burstCallback = onFrame
+        burstTargetCount = frameCount
+        burstCapturedCount = 0
+        burstStartMs = System.currentTimeMillis()
+        burstActive = true
 
-        for (i in 0 until frameCount) {
-            if (cancelBurstFlag) break
-            val deferred = CompletableDeferred<ByteArray>()
-            lastFrameDeferred = deferred
-
-            val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                addTarget(targetSurface)
-                set(CaptureRequest.JPEG_QUALITY, 94.toByte())
-                set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
-                set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
-                if (capabilities.hasOis) {
-                    set(
-                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
-                    )
-                }
-                if (capabilities.supportsManualExposure && (isManual || !isDaylightAuto)) {
-                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExposureNs)
-                    set(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
-                } else {
-                    // Daylight auto-pilot or LIMITED/LEGACY fallback keeps exposure safe
-                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                    set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, if (isDaylightAuto) -1 else 2)
-                }
+        val burstReq = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+            addTarget(pSurface)
+            addTarget(ySurface)
+            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, targetFpsRange)
+            set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+            set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+            if (capabilities.hasOis) {
+                set(
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                )
             }
+            if (capabilities.supportsManualExposure && (isManual || !isDaylightAuto)) {
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExposureNs)
+                set(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
+                // Keep frame duration fast enough for 24–30 fps when shutter is short
+                val minFrameDur = maxOf(targetExposureNs, 1_000_000_000L / 30L)
+                set(CaptureRequest.SENSOR_FRAME_DURATION, minFrameDur)
+            } else {
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, if (isDaylightAuto) -1 else 2)
+            }
+        }.build()
 
-            session.capture(builder.build(), null, bgHandler)
-            val bytes = deferred.await()
-            captured++
-            onFrameBytes(captured, frameCount, bytes)
-        }
-        captured
+        session.setRepeatingRequest(burstReq, null, bgHandler)
+        val count = deferred.await()
+        burstActive = false
+        burstCallback = null
+
+        // Restore normal viewfinder preview immediately after burst completes
+        startPreviewRepeating()
+        count
     }
 
     private fun chooseReasonableSize(sizes: List<Size>, targetMax: Int): Size {
@@ -252,13 +345,16 @@ class Camera2Controller(
     }
 
     fun release() {
-        cancelBurstFlag = true
+        burstActive = false
+        burstDoneDeferred?.complete(burstCapturedCount)
         captureSession?.close()
         captureSession = null
         cameraDevice?.close()
         cameraDevice = null
-        imageReader?.close()
-        imageReader = null
+        yuvReader?.close()
+        yuvReader = null
+        previewSurface?.release()
+        previewSurface = null
         bgThread?.quitSafely()
         bgThread = null
     }
