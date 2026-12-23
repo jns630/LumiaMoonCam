@@ -189,7 +189,8 @@ class StreamingStacker {
                 linear = developInput,
                 w = width,
                 h = height,
-                dream = d
+                dream = d,
+                boostGain = brightnessGain
             )
             else -> ImageStacker.developMaster(
                 linear = developInput,
@@ -197,7 +198,8 @@ class StreamingStacker {
                 h = height,
                 evLiftStops = evLiftStops,
                 dream = d,
-                isDaylight = isDaylightScene
+                isDaylight = isDaylightScene,
+                boostGain = brightnessGain
             )
         }
 
@@ -307,7 +309,8 @@ object ImageStacker {
         linear: FloatArray,
         w: Int,
         h: Int,
-        dream: Float
+        dream: Float,
+        boostGain: Float = 1f
     ): Bitmap {
         val count = w * h
 
@@ -533,6 +536,9 @@ object ImageStacker {
             }
         }
 
+        // Shadow-gated chroma denoise keeps BOOST 10x/20x skies velvet-clean without softening stars
+        val denoiseAmt = (0.48f + 0.14f * (boostGain.coerceAtLeast(1f) / 10f).coerceAtMost(1.5f)).coerceIn(0.45f, 0.88f)
+        applyShadowChromaDenoise(out, w, h, radius = max(2, min(w, h) / 220), strength = denoiseAmt)
         return encodeLinearArrayToBitmap(out, w, h)
     }
 
@@ -662,7 +668,8 @@ object ImageStacker {
         h: Int,
         evLiftStops: Double,
         dream: Float,
-        isDaylight: Boolean
+        isDaylight: Boolean,
+        boostGain: Float = 1f
     ): Bitmap {
         val count = w * h
 
@@ -745,8 +752,29 @@ object ImageStacker {
             developed[i3 + 2] = (lFinal + (b - lFinal) * sat).coerceIn(0f, 1f)
         }
 
-        val glowMix = if (dream > 0.35f) ((dream - 0.35f) / 0.65f) * (if (isDaylight) 0.16f else 0.26f) else 0f
-        if (!isDaylight || glowMix > 0f) {
+        val glowMix = if (dream > 0.35f) ((dream - 0.35f) / 0.65f) * (if (isDaylight) 0.14f else 0.18f) else 0f
+        if (!isDaylight) {
+            // Night Sight multi-scale local tone mapping: lifts dark shadows far more than bright lights
+            // while restoring crisp local micro-contrast instead of flat haze
+            applyLocalToneMapping(
+                rgb = developed,
+                w = w,
+                h = h,
+                strength = (0.48f + 0.32f * dream + 0.10f * (boostGain.coerceAtLeast(1f) / 10f).coerceAtMost(1.5f)).coerceIn(0.42f, 0.95f),
+                detailBoost = (1.18f + 0.28f * dream).coerceIn(1.1f, 1.55f)
+            )
+            // Shadow-gated chroma denoising: strong in noisy dark shadows, zero on bright crisp edges/highlights
+            val denoiseStrength = (0.58f + 0.18f * (boostGain.coerceAtLeast(1f) / 10f).coerceAtMost(1.6f)).coerceIn(0.55f, 0.92f)
+            applyShadowChromaDenoise(
+                rgb = developed,
+                w = w,
+                h = h,
+                radius = max(2, min(w, h) / 200),
+                strength = denoiseStrength
+            )
+        }
+
+        if (glowMix > 0f) {
             val copy = developed.copyOf()
             for (y in 1 until h - 1) {
                 for (x in 1 until w - 1) {
@@ -761,33 +789,180 @@ object ImageStacker {
                         }
                     }
                     sr /= 9f; sg /= 9f; sb /= 9f
-
-                    var r = copy[idx]
-                    var g = copy[idx + 1]
-                    var b = copy[idx + 2]
-
-                    if (!isDaylight) {
-                        val lOrig = 0.2126f * r + 0.7152f * g + 0.0722f * b
-                        val lAvg = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb
-                        r = lOrig + (sr - lAvg) * 0.65f + (r - lOrig) * 0.35f
-                        g = lOrig + (sg - lAvg) * 0.65f + (g - lOrig) * 0.35f
-                        b = lOrig + (sb - lAvg) * 0.65f + (b - lOrig) * 0.35f
-                    }
-
-                    if (glowMix > 0f) {
-                        r = r * (1f - glowMix) + sr * glowMix
-                        g = g * (1f - glowMix) + sg * glowMix
-                        b = b * (1f - glowMix) + sb * glowMix
-                    }
-
-                    developed[idx] = r.coerceIn(0f, 1f)
-                    developed[idx + 1] = g.coerceIn(0f, 1f)
-                    developed[idx + 2] = b.coerceIn(0f, 1f)
+                    developed[idx] = (copy[idx] * (1f - glowMix) + sr * glowMix).coerceIn(0f, 1f)
+                    developed[idx + 1] = (copy[idx + 1] * (1f - glowMix) + sg * glowMix).coerceIn(0f, 1f)
+                    developed[idx + 2] = (copy[idx + 2] * (1f - glowMix) + sb * glowMix).coerceIn(0f, 1f)
                 }
             }
         }
 
         return encodeLinearArrayToBitmap(developed, w, h)
+    }
+
+    /**
+     * Fast two-scale Night Sight local tone mapping (separable O(N) box-blur pyramid).
+     * Separates slow illumination base from fine detail so shadows brighten cleanly
+     * without crushing highlight contrast or looking foggy at BOOST 10x/20x.
+     */
+    private fun applyLocalToneMapping(
+        rgb: FloatArray,
+        w: Int,
+        h: Int,
+        strength: Float,
+        detailBoost: Float
+    ) {
+        val count = w * h
+        if (count <= 0 || w < 4 || h < 4) return
+
+        val lum = FloatArray(count)
+        for (i in 0 until count) {
+            val i3 = i * 3
+            lum[i] = 0.2126f * rgb[i3] + 0.7152f * rgb[i3 + 1] + 0.0722f * rgb[i3 + 2]
+        }
+
+        val rMid = max(2, min(w, h) / 96)
+        val rCoarse = max(8, min(w, h) / 24)
+        val midBase = boxBlur2D(lum, w, h, rMid)
+        val coarseBase = boxBlur2D(midBase, w, h, rCoarse)
+
+        val logGain = 1.0f + 2.4f * strength
+        val norm = asinh(logGain)
+
+        for (i in 0 until count) {
+            val l = lum[i]
+            if (l < 1e-5f) continue
+
+            val b = coarseBase[i].coerceIn(0.0005f, 1f)
+            val m = midBase[i].coerceIn(0.0005f, 1f)
+
+            // Compress slow illumination base strongly in shadows, gently in bright regions
+            val compBase = (asinh(b * logGain) / norm).coerceIn(0f, 1f)
+            // Keep medium-scale shading natural & restore fine high-frequency detail
+            val midRatio = (m / b).coerceIn(0.55f, 1.85f)
+            val fineDetail = l - m
+
+            // Local gain blend preserves bright stars/lamps while lifting dark regions crisply
+            val targetL = (compBase * (0.65f + 0.35f * midRatio) + fineDetail * detailBoost).coerceIn(0f, 1f)
+            val finalL = l * (1f - strength) + targetL * strength
+
+            // Clamp ratio to prevent extreme shadow noise spikes
+            val ratio = (finalL / l).coerceIn(0.45f, 3.2f)
+            val i3 = i * 3
+            rgb[i3] = (rgb[i3] * ratio).coerceIn(0f, 1f)
+            rgb[i3 + 1] = (rgb[i3 + 1] * ratio).coerceIn(0f, 1f)
+            rgb[i3 + 2] = (rgb[i3 + 2] * ratio).coerceIn(0f, 1f)
+        }
+    }
+
+    /**
+     * Shadow-gated chroma denoiser: blurs only (R-L, G-L, B-L) color differences
+     * with a luminance mask so dark shadow color speckle disappears while edges
+     * and bright colors stay razor-sharp.
+     */
+    private fun applyShadowChromaDenoise(
+        rgb: FloatArray,
+        w: Int,
+        h: Int,
+        radius: Int,
+        strength: Float
+    ) {
+        val count = w * h
+        if (count <= 0 || radius < 1 || w < 4 || h < 4) return
+
+        val lum = FloatArray(count)
+        val cR = FloatArray(count)
+        val cG = FloatArray(count)
+        val cB = FloatArray(count)
+
+        for (i in 0 until count) {
+            val i3 = i * 3
+            val r = rgb[i3]
+            val g = rgb[i3 + 1]
+            val b = rgb[i3 + 2]
+            val l = 0.2126f * r + 0.7152f * g + 0.0722f * b
+            lum[i] = l
+            cR[i] = r - l
+            cG[i] = g - l
+            cB[i] = b - l
+        }
+
+        val sR = boxBlur2D(cR, w, h, radius)
+        val sG = boxBlur2D(cG, w, h, radius)
+        val sB = boxBlur2D(cB, w, h, radius)
+
+        for (i in 0 until count) {
+            val l = lum[i]
+            // Full chroma denoise below l=0.06, tapers smoothly to ~0 above l=0.45
+            val shadowMask = ((0.45f - l) / 0.39f).coerceIn(0f, 1f)
+            val wMix = shadowMask * shadowMask * strength
+            if (wMix <= 0.01f) continue
+
+            val i3 = i * 3
+            val newCR = cR[i] * (1f - wMix) + sR[i] * wMix
+            val newCG = cG[i] * (1f - wMix) + sG[i] * wMix
+            val newCB = cB[i] * (1f - wMix) + sB[i] * wMix
+
+            rgb[i3] = (l + newCR).coerceIn(0f, 1f)
+            rgb[i3 + 1] = (l + newCG).coerceIn(0f, 1f)
+            rgb[i3 + 2] = (l + newCB).coerceIn(0f, 1f)
+        }
+    }
+
+    /**
+     * O(N) separable horizontal + vertical box blur (pseudo-Gaussian smooth base).
+     */
+    private fun boxBlur2D(src: FloatArray, w: Int, h: Int, radius: Int): FloatArray {
+        val r = radius.coerceIn(1, max(1, min(w, h) / 4))
+        val tmp = FloatArray(src.size)
+        val dst = FloatArray(src.size)
+
+        // Horizontal pass using running sum
+        for (y in 0 until h) {
+            val row = y * w
+            var sum = 0f
+            var cnt = 0
+            for (x in 0..min(w - 1, r)) {
+                sum += src[row + x]
+                cnt++
+            }
+            for (x in 0 until w) {
+                tmp[row + x] = sum / cnt
+                val addX = x + r + 1
+                if (addX < w) {
+                    sum += src[row + addX]
+                    cnt++
+                }
+                val remX = x - r
+                if (remX >= 0) {
+                    sum -= src[row + remX]
+                    cnt--
+                }
+            }
+        }
+
+        // Vertical pass using running sum
+        for (x in 0 until w) {
+            var sum = 0f
+            var cnt = 0
+            for (y in 0..min(h - 1, r)) {
+                sum += tmp[y * w + x]
+                cnt++
+            }
+            for (y in 0 until h) {
+                dst[y * w + x] = sum / cnt
+                val addY = y + r + 1
+                if (addY < h) {
+                    sum += tmp[addY * w + x]
+                    cnt++
+                }
+                val remY = y - r
+                if (remY >= 0) {
+                    sum -= tmp[remY * w + x]
+                    cnt--
+                }
+            }
+        }
+        return dst
     }
 
     private fun encodeLinearArrayToBitmap(arr: FloatArray, w: Int, h: Int): Bitmap {

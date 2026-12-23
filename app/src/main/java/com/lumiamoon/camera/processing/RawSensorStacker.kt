@@ -223,7 +223,8 @@ class RawSensorStacker(
                 linear = developInput,
                 w = width,
                 h = height,
-                dream = d
+                dream = d,
+                boostGain = brightnessGain
             )
             else -> ImageStacker.developMaster(
                 linear = developInput,
@@ -231,7 +232,8 @@ class RawSensorStacker(
                 h = height,
                 evLiftStops = evLiftStops,
                 dream = d,
-                isDaylight = isDaylightScene
+                isDaylight = isDaylightScene,
+                boostGain = brightnessGain
             )
         }
 
