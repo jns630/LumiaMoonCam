@@ -19,7 +19,8 @@ data class SensorCapabilities(
     val sensorOrientation: Int,
     val hasOis: Boolean,
     val hardwareLevelLabel: String,
-    val supportsManualExposure: Boolean
+    val supportsManualExposure: Boolean,
+    val supportsRawSensor: Boolean = false
 )
 
 data class ManualSettings(

@@ -26,6 +26,8 @@ import com.lumiamoon.camera.camera.Camera2Controller
 import com.lumiamoon.camera.physics.ExposurePhysics
 import com.lumiamoon.camera.physics.ExposurePlan
 import com.lumiamoon.camera.physics.ManualSettings
+import com.lumiamoon.camera.processing.RawSensorStacker
+import com.lumiamoon.camera.processing.StackResult
 import com.lumiamoon.camera.processing.StreamingStacker
 import com.lumiamoon.camera.storage.MediaStorageHelper
 import com.lumiamoon.camera.ui.LumiaCameraScreen
@@ -42,6 +44,7 @@ class MainActivity : ComponentActivity() {
     private var dreamFactor = mutableStateOf(0.65f)
     private var manualSettings = mutableStateOf(ManualSettings(enabled = false))
     private var saveFits = mutableStateOf(true)
+    private var useRaw16Bit = mutableStateOf(true)
     private var astroMode = mutableStateOf(false)
     private var catVisionMode = mutableStateOf(false)
     private var isCapturing = mutableStateOf(false)
@@ -133,6 +136,7 @@ class MainActivity : ComponentActivity() {
                     dreamFactor = dreamFactor.value,
                     manual = manualSettings.value,
                     saveFits = saveFits.value,
+                    useRaw16Bit = useRaw16Bit.value,
                     astroMode = astroMode.value,
                     catVisionMode = catVisionMode.value,
                     isCapturing = isCapturing.value,
@@ -142,6 +146,7 @@ class MainActivity : ComponentActivity() {
                     onDreamChange = { dreamFactor.value = it },
                     onManualChange = { manualSettings.value = it },
                     onToggleFits = { saveFits.value = !saveFits.value },
+                    onToggleRaw16Bit = { useRaw16Bit.value = !useRaw16Bit.value },
                     onToggleAstro = { astroMode.value = !astroMode.value },
                     onToggleCatVision = { catVisionMode.value = !catVisionMode.value },
                     onCaptureClick = { startStackedCapture(plan) },
@@ -188,44 +193,7 @@ class MainActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             try {
-                val stacker = StreamingStacker()
-
-                val captured = cameraController.captureVideoBurstStreaming(
-                    frameCount = plan.frameCount,
-                    targetExposureNs = plan.frameExposureNs,
-                    targetIso = plan.targetIso,
-                    isDaylightAuto = plan.isDaylightScene && !manualSettings.value.enabled,
-                    isManual = manualSettings.value.enabled
-                ) { done, total, fps, frame ->
-                    stacker.addYuvFrame(
-                        yPlane = frame.y,
-                        uPlane = frame.u,
-                        vPlane = frame.v,
-                        w = frame.width,
-                        h = frame.height,
-                        yRowStride = frame.yRowStride,
-                        uRowStride = frame.uRowStride,
-                        vRowStride = frame.vRowStride,
-                        uPixelStride = frame.uPixelStride,
-                        vPixelStride = frame.vPixelStride
-                    )
-                    runOnUiThread {
-                        progress.value = (done.toFloat() / total) * 0.90f
-                        val nrX = kotlin.math.sqrt(done.toDouble())
-                        statusText.value = if (total == 1) {
-                            "Developing photo..."
-                        } else {
-                            "${plan.captureModeLabel}: $done/$total @ ${"%.1f".format(fps)} fps (NR ${"%.1f".format(nrX)}x)"
-                        }
-                    }
-                }
-
-                if (captured == 0 || stacker.framesAccumulated == 0) {
-                    statusText.value = "Capture failed — try again."
-                    isCapturing.value = false
-                    return@launch
-                }
-
+                val doRaw = useRaw16Bit.value && cameraController.capabilities.supportsRawSensor
                 val displayRotDeg = when (windowManager.defaultDisplay?.rotation) {
                     Surface.ROTATION_90 -> 90
                     Surface.ROTATION_180 -> 180
@@ -234,16 +202,86 @@ class MainActivity : ComponentActivity() {
                 }
                 val finalRotation = (cameraController.capabilities.sensorOrientation - displayRotDeg + 360) % 360
 
-                statusText.value = "Developing ${stacker.framesAccumulated}x linear master..."
-                val result = withContext(Dispatchers.Default) {
-                    stacker.finalize(
-                        evLiftStops = plan.evLiftStops,
-                        dreamFactor = dreamFactor.value,
-                        isDaylightScene = plan.isDaylightScene && !manualSettings.value.enabled,
-                        astroMode = astroMode.value,
-                        catVisionMode = catVisionMode.value,
-                        rotationDegrees = finalRotation
-                    )
+                val result: StackResult
+                if (doRaw) {
+                    val rawStacker = RawSensorStacker(maxStackDim = 2048)
+                    val captured = cameraController.captureRawBurstStreaming(
+                        frameCount = plan.frameCount,
+                        targetExposureNs = plan.frameExposureNs,
+                        targetIso = plan.targetIso,
+                        isDaylightAuto = plan.isDaylightScene && !manualSettings.value.enabled,
+                        isManual = manualSettings.value.enabled
+                    ) { done, total, fps, frame ->
+                        rawStacker.addRawFrame(frame)
+                        runOnUiThread {
+                            progress.value = (done.toFloat() / total) * 0.90f
+                            val nrX = kotlin.math.sqrt(done.toDouble())
+                            statusText.value = "RAW16 ${plan.captureModeLabel}: $done/$total @ ${"%.1f".format(fps)} fps (NR ${"%.1f".format(nrX)}x)"
+                        }
+                    }
+                    if (captured == 0 || rawStacker.framesAccumulated == 0) {
+                        statusText.value = "RAW capture failed — toggle YUV8 or retry."
+                        isCapturing.value = false
+                        return@launch
+                    }
+                    statusText.value = "Developing ${rawStacker.framesAccumulated}x RAW16 master..."
+                    result = withContext(Dispatchers.Default) {
+                        rawStacker.finalize(
+                            evLiftStops = plan.evLiftStops,
+                            dreamFactor = dreamFactor.value,
+                            isDaylightScene = plan.isDaylightScene && !manualSettings.value.enabled,
+                            astroMode = astroMode.value,
+                            catVisionMode = catVisionMode.value,
+                            rotationDegrees = finalRotation
+                        )
+                    }
+                } else {
+                    val stacker = StreamingStacker()
+                    val captured = cameraController.captureVideoBurstStreaming(
+                        frameCount = plan.frameCount,
+                        targetExposureNs = plan.frameExposureNs,
+                        targetIso = plan.targetIso,
+                        isDaylightAuto = plan.isDaylightScene && !manualSettings.value.enabled,
+                        isManual = manualSettings.value.enabled
+                    ) { done, total, fps, frame ->
+                        stacker.addYuvFrame(
+                            yPlane = frame.y,
+                            uPlane = frame.u,
+                            vPlane = frame.v,
+                            w = frame.width,
+                            h = frame.height,
+                            yRowStride = frame.yRowStride,
+                            uRowStride = frame.uRowStride,
+                            vRowStride = frame.vRowStride,
+                            uPixelStride = frame.uPixelStride,
+                            vPixelStride = frame.vPixelStride
+                        )
+                        runOnUiThread {
+                            progress.value = (done.toFloat() / total) * 0.90f
+                            val nrX = kotlin.math.sqrt(done.toDouble())
+                            statusText.value = if (total == 1) {
+                                "Developing photo..."
+                            } else {
+                                "${plan.captureModeLabel}: $done/$total @ ${"%.1f".format(fps)} fps (NR ${"%.1f".format(nrX)}x)"
+                            }
+                        }
+                    }
+                    if (captured == 0 || stacker.framesAccumulated == 0) {
+                        statusText.value = "Capture failed — try again."
+                        isCapturing.value = false
+                        return@launch
+                    }
+                    statusText.value = "Developing ${stacker.framesAccumulated}x linear master..."
+                    result = withContext(Dispatchers.Default) {
+                        stacker.finalize(
+                            evLiftStops = plan.evLiftStops,
+                            dreamFactor = dreamFactor.value,
+                            isDaylightScene = plan.isDaylightScene && !manualSettings.value.enabled,
+                            astroMode = astroMode.value,
+                            catVisionMode = catVisionMode.value,
+                            rotationDegrees = finalRotation
+                        )
+                    }
                 }
 
                 val savedUri = withContext(Dispatchers.IO) {

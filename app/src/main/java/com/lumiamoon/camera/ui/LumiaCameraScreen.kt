@@ -65,6 +65,7 @@ fun LumiaCameraScreen(
     dreamFactor: Float,
     manual: ManualSettings,
     saveFits: Boolean,
+    useRaw16Bit: Boolean,
     astroMode: Boolean,
     catVisionMode: Boolean,
     isCapturing: Boolean,
@@ -74,6 +75,7 @@ fun LumiaCameraScreen(
     onDreamChange: (Float) -> Unit,
     onManualChange: (ManualSettings) -> Unit,
     onToggleFits: () -> Unit,
+    onToggleRaw16Bit: () -> Unit,
     onToggleAstro: () -> Unit,
     onToggleCatVision: () -> Unit,
     onCaptureClick: () -> Unit,
@@ -471,21 +473,46 @@ fun LumiaCameraScreen(
                             letterSpacing = 0.5.sp
                         )
                     }
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(if (saveFits) LumiaCyan else Color.Transparent)
-                            .border(1.dp, if (saveFits) LumiaCyan else MetroMuted, RoundedCornerShape(2.dp))
-                            .clickable { onToggleFits() }
-                            .padding(horizontal = 9.dp, vertical = 4.dp)
-                    ) {
-                        Text(
-                            text = if (saveFits) "FITS ON" else "JPG ONLY",
-                            color = MetroWhite,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.5.sp
-                        )
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(if (saveFits) LumiaCyan else Color.Transparent)
+                                .border(1.dp, if (saveFits) LumiaCyan else MetroMuted, RoundedCornerShape(2.dp))
+                                .clickable { onToggleFits() }
+                                .padding(horizontal = 7.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = if (saveFits) "FITS" else "JPG",
+                                color = MetroWhite,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        val rawEnabled = capabilities.supportsRawSensor
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(if (useRaw16Bit && rawEnabled) LumiaAmber else Color.Transparent)
+                                .border(
+                                    1.dp,
+                                    when {
+                                        !rawEnabled -> Color(0xFF444444)
+                                        useRaw16Bit -> LumiaAmber
+                                        else -> MetroMuted
+                                    },
+                                    RoundedCornerShape(2.dp)
+                                )
+                                .clickable(enabled = rawEnabled) { onToggleRaw16Bit() }
+                                .padding(horizontal = 7.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = if (!rawEnabled) "NO RAW" else if (useRaw16Bit) "RAW16" else "YUV8",
+                                color = if (useRaw16Bit && rawEnabled) MetroBlack else if (rawEnabled) MetroWhite else Color(0xFF666666),
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
 

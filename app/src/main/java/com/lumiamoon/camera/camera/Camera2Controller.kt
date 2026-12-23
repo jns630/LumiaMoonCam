@@ -16,7 +16,9 @@ import android.util.Size
 import android.view.Surface
 import android.view.TextureView
 import com.lumiamoon.camera.physics.SensorCapabilities
+import com.lumiamoon.camera.processing.RawFrameData
 import kotlinx.coroutines.CompletableDeferred
+import java.nio.ByteOrder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
@@ -54,7 +56,14 @@ class Camera2Controller(
     private var captureSession: CameraCaptureSession? = null
     private var previewSurface: Surface? = null
     private var yuvReader: ImageReader? = null
+    private var rawReader: ImageReader? = null
     private var bgThread: HandlerThread? = null
+    private var rawCfaPattern: Int = CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB
+    private var rawBlackLevel: FloatArray = floatArrayOf(64f, 64f, 64f, 64f)
+    private var rawWhiteLevel: Float = 1023f
+    private var lastRGain: Float = 1.6f
+    private var lastGGain: Float = 1.0f
+    private var lastBGain: Float = 1.5f
     private var bgHandler: Handler? = null
     private var activeTextureView: TextureView? = null
     private var chosenSize: Size = Size(1280, 720)
@@ -71,6 +80,9 @@ class Camera2Controller(
     private var burstStartMs = 0L
 
     private var frameChannel: Channel<YuvFrameData>? = null
+    private var rawChannel: Channel<RawFrameData>? = null
+    @Volatile
+    private var rawBurstActive = false
 
     var capabilities: SensorCapabilities = SensorCapabilities(
         minExposureNs = 100_000L,
@@ -90,7 +102,9 @@ class Camera2Controller(
 
     fun requestCancelBurst() {
         burstActive = false
+        rawBurstActive = false
         frameChannel?.close()
+        rawChannel?.close()
     }
 
     fun start(textureView: TextureView) {
@@ -142,6 +156,21 @@ class Camera2Controller(
             val manualSupported = caps.contains(
                 CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR
             )
+            val rawCapable = caps.contains(
+                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW
+            )
+            rawCfaPattern = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
+                ?: CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB
+            val blPattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
+            if (blPattern != null) {
+                rawBlackLevel = floatArrayOf(
+                    blPattern.getOffsetForIndex(0, 0).toFloat(),
+                    blPattern.getOffsetForIndex(1, 0).toFloat(),
+                    blPattern.getOffsetForIndex(0, 1).toFloat(),
+                    blPattern.getOffsetForIndex(1, 1).toFloat()
+                )
+            }
+            rawWhiteLevel = (chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023).toFloat()
 
             val hwLabel = when (hwLevel) {
                 CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
@@ -160,7 +189,8 @@ class Camera2Controller(
                 sensorOrientation = orient,
                 hasOis = oisModes?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true,
                 hardwareLevelLabel = hwLabel,
-                supportsManualExposure = manualSupported
+                supportsManualExposure = manualSupported,
+                supportsRawSensor = rawCapable
             )
             break
         }
@@ -174,6 +204,60 @@ class Camera2Controller(
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         val yuvSizes = map?.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
         chosenSize = chooseReasonableSize(yuvSizes, targetMax = 1280)
+
+        val rawSizes = if (capabilities.supportsRawSensor) {
+            map?.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty()
+        } else emptyList()
+        if (rawSizes.isNotEmpty()) {
+            val chosenRaw = rawSizes.maxByOrNull { it.width * it.height }!!
+            rawReader = ImageReader.newInstance(
+                chosenRaw.width,
+                chosenRaw.height,
+                ImageFormat.RAW_SENSOR,
+                3
+            ).apply {
+                setOnImageAvailableListener({ reader ->
+                    val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                    try {
+                        if (!rawBurstActive) return@setOnImageAvailableListener
+                        if (burstCapturedCount >= burstTargetCount) {
+                            rawBurstActive = false
+                            rawChannel?.close()
+                            return@setOnImageAvailableListener
+                        }
+                        val p0 = img.planes[0]
+                        val buf = p0.buffer.order(ByteOrder.LITTLE_ENDIAN)
+                        val shortCount = buf.remaining() / 2
+                        val shorts = ShortArray(shortCount)
+                        buf.asShortBuffer().get(shorts)
+
+                        val frame = RawFrameData(
+                            pixels = shorts,
+                            width = img.width,
+                            height = img.height,
+                            rowStridePixels = p0.rowStride / 2,
+                            cfaPattern = rawCfaPattern,
+                            blackLevel = rawBlackLevel.copyOf(),
+                            whiteLevel = rawWhiteLevel,
+                            rGain = lastRGain,
+                            gGain = lastGGain,
+                            bGain = lastBGain
+                        )
+                        if (rawChannel?.trySend(frame)?.isSuccess == true) {
+                            burstCapturedCount++
+                            if (burstCapturedCount >= burstTargetCount) {
+                                rawBurstActive = false
+                                rawChannel?.close()
+                            }
+                        }
+                    } finally {
+                        img.close()
+                    }
+                }, handler)
+            }
+        } else {
+            rawReader = null
+        }
 
         yuvReader = ImageReader.newInstance(
             chosenSize.width,
@@ -273,9 +357,12 @@ class Camera2Controller(
         previewSurface = pSurface
         val ySurface = yuvReader?.surface ?: return
 
+        val surfaces = mutableListOf(pSurface, ySurface)
+        rawReader?.surface?.let { surfaces.add(it) }
+
         try {
             camera.createCaptureSession(
-                listOf(pSurface, ySurface),
+                surfaces,
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
                         captureSession = session
@@ -320,6 +407,11 @@ class Camera2Controller(
                     if (frameCountTick % 8 != 0) return
                     val exp = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 33_000_000L
                     val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 400
+                    result.get(CaptureResult.COLOR_CORRECTION_GAINS)?.let { gains ->
+                        lastRGain = gains.red.coerceIn(0.8f, 3.2f)
+                        lastGGain = ((gains.greenEven + gains.greenOdd) * 0.5f).coerceIn(0.8f, 2.0f)
+                        lastBGain = gains.blue.coerceIn(0.8f, 3.2f)
+                    }
                     val approxLuma = if (exp < 2_000_000L) 0.22
                     else (0.18 * (10_000_000.0 / maxOf(exp, 1_000_000L))).coerceIn(0.008, 0.35)
                     onTelemetry(exp, iso, approxLuma)
@@ -421,6 +513,67 @@ class Camera2Controller(
         processed
     }
 
+    /**
+     * Captures true linear uncompressed ImageFormat.RAW_SENSOR frames for maximum
+     * 16-bit-class dynamic range stacking (saves directly into 16-bit linear FITS).
+     */
+    suspend fun captureRawBurstStreaming(
+        frameCount: Int,
+        targetExposureNs: Long,
+        targetIso: Int,
+        isDaylightAuto: Boolean,
+        isManual: Boolean,
+        onFrame: suspend (done: Int, total: Int, fps: Double, frame: RawFrameData) -> Unit
+    ): Int = withContext(Dispatchers.Default) {
+        val camera = cameraDevice ?: return@withContext 0
+        val session = captureSession ?: return@withContext 0
+        val pSurface = previewSurface ?: return@withContext 0
+        val rSurface = rawReader?.surface ?: return@withContext 0
+        val handler = bgHandler ?: return@withContext 0
+
+        val channel = Channel<RawFrameData>(capacity = 2, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        rawChannel = channel
+        burstTargetCount = frameCount
+        burstCapturedCount = 0
+        burstStartMs = System.currentTimeMillis()
+        rawBurstActive = true
+
+        val rawReq = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+            addTarget(pSurface)
+            addTarget(rSurface)
+            set(CaptureRequest.CONTROL_AWB_LOCK, true)
+            set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
+            set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+            set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_OFF)
+            set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_FAST)
+            if (capabilities.hasOis) {
+                set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+            }
+            if (capabilities.supportsManualExposure && (isManual || !isDaylightAuto)) {
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExposureNs)
+                set(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
+            } else {
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            }
+        }.build()
+
+        session.setRepeatingRequest(rawReq, null, handler)
+
+        var processed = 0
+        for (frame in channel) {
+            processed++
+            val elapsedSec = maxOf((System.currentTimeMillis() - burstStartMs) / 1000.0, 0.05)
+            val fps = processed / elapsedSec
+            onFrame(processed, frameCount, fps, frame)
+        }
+
+        rawBurstActive = false
+        rawChannel = null
+        updatePreview(manualEnabled = isManual, manualExposureNs = targetExposureNs, manualIso = targetIso)
+        processed
+    }
+
     private fun chooseReasonableSize(sizes: List<Size>, targetMax: Int): Size {
         if (sizes.isEmpty()) return Size(1280, 720)
         return sizes
@@ -439,6 +592,8 @@ class Camera2Controller(
         cameraDevice = null
         try { yuvReader?.close() } catch (_: Exception) {}
         yuvReader = null
+        try { rawReader?.close() } catch (_: Exception) {}
+        rawReader = null
         try { previewSurface?.release() } catch (_: Exception) {}
         previewSurface = null
         bgThread?.quitSafely()
