@@ -7,6 +7,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -15,17 +16,23 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.lumiamoon.camera.physics.ExposurePlan
 import com.lumiamoon.camera.physics.ManualSettings
 import com.lumiamoon.camera.physics.SensorCapabilities
+import kotlinx.coroutines.delay
 import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -54,25 +61,60 @@ fun LumiaCameraScreen(
     onToggleFits: () -> Unit,
     onCaptureClick: () -> Unit,
     onCancelClick: () -> Unit,
+    onTapToFocus: (Float, Float) -> Unit,
+    onThumbnailClick: () -> Unit,
     onPreviewReady: (TextureView) -> Unit
 ) {
+    var focusPoint by remember { mutableStateOf<Offset?>(null) }
+    var viewSize by remember { mutableStateOf(IntSize.Zero) }
+
+    LaunchedEffect(focusPoint) {
+        if (focusPoint != null) {
+            delay(1100)
+            focusPoint = null
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(MetroBlack)
+            .onSizeChanged { viewSize = it }
+            .pointerInput(Unit) {
+                detectTapGestures { offset ->
+                    if (viewSize.width > 0 && viewSize.height > 0) {
+                        focusPoint = offset
+                        onTapToFocus(
+                            offset.x / viewSize.width.toFloat(),
+                            offset.y / viewSize.height.toFloat()
+                        )
+                    }
+                }
+            }
     ) {
         AndroidView(
             factory = { ctx -> TextureView(ctx).also(onPreviewReady) },
             modifier = Modifier.fillMaxSize()
         )
 
-        // Top Metro Telemetry Strip
+        // Tap-to-focus Lumia reticle
+        focusPoint?.let { pt ->
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset((pt.x - 36).roundToInt(), (pt.y - 36).roundToInt()) }
+                    .size(72.dp)
+                    .border(1.5.dp, LumiaCyan, RoundedCornerShape(2.dp))
+            )
+        }
+
+        // Top Metro Telemetry Strip (safe-area aware)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.TopCenter)
                 .background(MetroSurface)
-                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .statusBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -116,13 +158,14 @@ fun LumiaCameraScreen(
             }
         }
 
-        // Bottom Controls
+        // Bottom Controls (safe-area aware)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
                 .background(MetroSurface)
-                .padding(horizontal = 18.dp, vertical = 14.dp),
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp, vertical = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             if (isCapturing || statusText.isNotEmpty()) {
@@ -133,7 +176,7 @@ fun LumiaCameraScreen(
                     fontFamily = FontFamily.Monospace
                 )
                 if (isCapturing) {
-                    Spacer(modifier = Modifier.height(6.dp))
+                    Spacer(modifier = Modifier.height(5.dp))
                     LinearProgressIndicator(
                         progress = { progress.coerceIn(0f, 1f) },
                         color = LumiaCyan,
@@ -146,7 +189,6 @@ fun LumiaCameraScreen(
                 Spacer(modifier = Modifier.height(8.dp))
             }
 
-            // AUTO PILOT / MANUAL mode switch row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -177,7 +219,6 @@ fun LumiaCameraScreen(
                 )
             }
 
-            // Expandable Full Manual Sliders
             AnimatedVisibility(visible = manual.enabled) {
                 val minSec = (capabilities.minExposureNs / 1_000_000_000.0).coerceAtLeast(1.0 / 16000.0)
                 val maxSec = (capabilities.maxExposureNs / 1_000_000_000.0).coerceAtLeast(minSec * 2)
@@ -232,7 +273,6 @@ fun LumiaCameraScreen(
 
             Spacer(modifier = Modifier.height(6.dp))
 
-            // Realism <-> Dream slider (always available)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -322,13 +362,14 @@ fun LumiaCameraScreen(
                     modifier = Modifier
                         .size(52.dp)
                         .border(1.dp, MetroMuted, RoundedCornerShape(2.dp))
-                        .background(Color(0xFF1A1A1A)),
+                        .background(Color(0xFF1A1A1A))
+                        .clickable(enabled = lastThumbnail != null) { onThumbnailClick() },
                     contentAlignment = Alignment.Center
                 ) {
                     if (lastThumbnail != null) {
                         Image(
                             bitmap = lastThumbnail.asImageBitmap(),
-                            contentDescription = "Last shot",
+                            contentDescription = "Open last photo",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()
                         )

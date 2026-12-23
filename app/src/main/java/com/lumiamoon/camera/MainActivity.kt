@@ -1,9 +1,12 @@
 package com.lumiamoon.camera
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Bundle
+import android.view.TextureView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -16,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
 import com.lumiamoon.camera.camera.Camera2Controller
 import com.lumiamoon.camera.physics.ExposurePhysics
@@ -31,6 +35,7 @@ import kotlinx.coroutines.withContext
 class MainActivity : ComponentActivity() {
 
     private lateinit var cameraController: Camera2Controller
+    private var textureViewRef: TextureView? = null
 
     private var hasPermission = mutableStateOf(false)
     private var dreamFactor = mutableStateOf(0.75f)
@@ -40,6 +45,7 @@ class MainActivity : ComponentActivity() {
     private var statusText = mutableStateOf("")
     private var progress = mutableStateOf(0f)
     private var lastThumbnail = mutableStateOf<Bitmap?>(null)
+    private var lastSavedUri = mutableStateOf<Uri?>(null)
 
     private var meteredExpNs = mutableStateOf(33_000_000L)
     private var meteredIso = mutableStateOf(400)
@@ -49,10 +55,14 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasPermission.value = granted
+        if (granted) {
+            textureViewRef?.let { cameraController.start(it) }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
 
         cameraController = Camera2Controller(this) { expNs, iso, luma ->
             meteredExpNs.value = expNs
@@ -102,6 +112,18 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                // Live manual preview feedback
+                LaunchedEffect(manualSettings.value) {
+                    if (!isCapturing.value) {
+                        val m = manualSettings.value
+                        cameraController.updatePreview(
+                            manualEnabled = m.enabled,
+                            manualExposureNs = (m.shutterSec * 1_000_000_000.0).toLong(),
+                            manualIso = m.iso
+                        )
+                    }
+                }
+
                 LumiaCameraScreen(
                     capabilities = cameraController.capabilities,
                     plan = plan,
@@ -118,12 +140,37 @@ class MainActivity : ComponentActivity() {
                     onCaptureClick = { startStackedCapture(plan) },
                     onCancelClick = {
                         cameraController.requestCancelBurst()
-                        statusText.value = "Stopping burst & developing captured frames..."
+                        statusText.value = "Stopping burst & developing..."
                     },
-                    onPreviewReady = { tv -> cameraController.start(tv) }
+                    onTapToFocus = { nx, ny -> cameraController.triggerFocusAndMeter(nx, ny) },
+                    onThumbnailClick = {
+                        lastSavedUri.value?.let { uri ->
+                            val intent = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(uri, "image/jpeg")
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            try { startActivity(intent) } catch (_: Exception) {}
+                        }
+                    },
+                    onPreviewReady = { tv ->
+                        textureViewRef = tv
+                        cameraController.start(tv)
+                    }
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (hasPermission.value) {
+            textureViewRef?.let { cameraController.start(it) }
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        cameraController.release()
     }
 
     private fun startStackedCapture(plan: ExposurePlan) {
@@ -150,8 +197,10 @@ class MainActivity : ComponentActivity() {
                         w = frame.width,
                         h = frame.height,
                         yRowStride = frame.yRowStride,
-                        uvRowStride = frame.uvRowStride,
-                        uvPixelStride = frame.uvPixelStride
+                        uRowStride = frame.uRowStride,
+                        vRowStride = frame.vRowStride,
+                        uPixelStride = frame.uPixelStride,
+                        vPixelStride = frame.vPixelStride
                     )
                     runOnUiThread {
                         progress.value = (done.toFloat() / total) * 0.90f
@@ -174,12 +223,13 @@ class MainActivity : ComponentActivity() {
                     stacker.finalize(
                         evLiftStops = plan.evLiftStops,
                         dreamFactor = dreamFactor.value,
-                        isDaylightScene = plan.isDaylightScene && !manualSettings.value.enabled
+                        isDaylightScene = plan.isDaylightScene && !manualSettings.value.enabled,
+                        rotationDegrees = cameraController.capabilities.sensorOrientation
                     )
                 }
 
-                withContext(Dispatchers.IO) {
-                    MediaStorageHelper.saveJpeg(this@MainActivity, result.finalBitmap)
+                val savedUri = withContext(Dispatchers.IO) {
+                    val uri = MediaStorageHelper.saveJpeg(this@MainActivity, result.finalBitmap)
                     if (saveFits.value) {
                         MediaStorageHelper.saveFits(
                             context = this@MainActivity,
@@ -192,14 +242,16 @@ class MainActivity : ComponentActivity() {
                             dreamFactor = dreamFactor.value
                         )
                     }
+                    uri
                 }
 
                 lastThumbnail.value = result.finalBitmap
+                lastSavedUri.value = savedUri
                 progress.value = 1f
                 statusText.value = if (saveFits.value) {
-                    "Saved JPG + FITS (${result.stackedFrameCount}x video stack)"
+                    "Saved JPG + FITS (${result.stackedFrameCount}x)"
                 } else {
-                    "Saved JPG (${result.stackedFrameCount}x video stack)"
+                    "Saved JPG (${result.stackedFrameCount}x)"
                 }
             } catch (e: Exception) {
                 statusText.value = "Error: ${e.message}"
@@ -207,10 +259,5 @@ class MainActivity : ComponentActivity() {
                 isCapturing.value = false
             }
         }
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        cameraController.release()
     }
 }

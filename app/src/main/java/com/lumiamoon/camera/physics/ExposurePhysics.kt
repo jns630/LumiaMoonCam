@@ -16,6 +16,7 @@ data class SensorCapabilities(
     val maxIso: Int,
     val apertureFNumber: Float,
     val focalLengthMm: Float,
+    val sensorOrientation: Int,
     val hasOis: Boolean,
     val hardwareLevelLabel: String,
     val supportsManualExposure: Boolean
@@ -48,19 +49,10 @@ data class ExposurePlan(
     val isDaylightScene: Boolean
 )
 
-/**
- * Full-range physics engine covering:
- * - SUNLIGHT (EV >= 11.5): extreme fast shutter (1/1000s–1/4000s+), min ISO, zero blowout
- * - DAYLIGHT / INDOOR (EV 5.0–11.5): crisp handheld shutter, low ISO, gentle highlight-safe lift
- * - 1/3 MAX (low light, moderate): Lumia-style ~1/3 max shutter speed with multi-frame stacking
- * - FAST BURST (ultra-dark EV <= 1.5): fast anti-blur shutter with up to 400 streaming frames
- * - MANUAL: full user override for shutter, ISO, sample count (1..400), and EV lift (-2..+7.5)
- */
 object ExposurePhysics {
 
     private const val REALISTIC_RECOVERY_EV = 4.5
     private const val SUNNY_DREAM_TARGET_EV = 11.5
-
     private const val SNR_GOAL_REALISM = 22.0
     private const val SNR_GOAL_DREAM = 38.0
 
@@ -75,7 +67,7 @@ object ExposurePhysics {
         medianLuma01: Double
     ): Double {
         val tSec = max(exposureNs / 1_000_000_000.0, 1e-6)
-        val nSq = (max(apertureF, 1.0f)).toDouble().pow(2.0)
+        val nSq = max(apertureF, 1.0f).toDouble().pow(2.0)
         val evRaw = log2(nSq / tSec) - log2(max(iso, 25) / 100.0)
         val lumaCorrection = log2(max(medianLuma01, 0.002) / 0.18)
         return evRaw + lumaCorrection
@@ -91,9 +83,9 @@ object ExposurePhysics {
         handheldMaxSecOverride: Double = 0.50
     ): ExposurePlan {
         val d = dreamFactor.coerceIn(0f, 1f)
-        val maxDevSec = caps.maxExposureNs / 1_000_000_000.0
+        val maxDevSec = max(caps.maxExposureNs / 1_000_000_000.0, 1.0 / 30.0)
         val minDevSec = caps.minExposureNs / 1_000_000_000.0
-        val safeMinSec = minDevSec.coerceAtLeast(1.0 / 16000.0)
+        val safeMinSec = minDevSec.coerceIn(1.0 / 16000.0, maxDevSec * 0.5)
 
         val measuredEv = estimateSceneEv100(
             apertureF = caps.apertureFNumber,
@@ -103,16 +95,15 @@ object ExposurePhysics {
         )
         val isDaylight = measuredEv >= 8.5
 
-        // FULL MANUAL OVERRIDE
         if (manual.enabled) {
-            val frameSec = manual.shutterSec.coerceIn(safeMinSec, maxDevSec.coerceAtLeast(safeMinSec))
+            val frameSec = manual.shutterSec.coerceIn(safeMinSec, maxDevSec)
             val frameNs = (frameSec * 1_000_000_000.0).toLong()
             val iso = manual.iso.coerceIn(caps.minIso, caps.maxIso)
             val n = manual.frameCount.coerceIn(MIN_HANDHELD_SAMPLES, MAX_MANUAL_SAMPLES)
             val evLift = manual.evLiftStops.coerceIn(-2.5, 7.5)
 
             val shutterGainStops = log2(max(frameSec, 1e-6) / max(measuredExposureNs / 1e9, 1e-6))
-            val signalE = max(medianLuma01 * 1000.0 * 2.0.pow(shutterGainStops * 0.6), 2.5)
+            val signalE = max(medianLuma01 * 1000.0 * 2.0.pow(shutterGainStops * 0.5), 2.5)
             val readNoiseE = 3.2 * (iso.toDouble() / max(caps.minIso, 50)).pow(0.42)
             val snr1 = signalE / sqrt(signalE + readNoiseE * readNoiseE)
             val snrN = snr1 * sqrt(n.toDouble())
@@ -139,7 +130,6 @@ object ExposurePhysics {
             )
         }
 
-        // AUTO-PILOT MODE
         val meteredSec = (measuredExposureNs / 1_000_000_000.0).coerceIn(safeMinSec, maxDevSec)
         val oneThirdMaxSec = maxDevSec / 3.0
         val eq35mm = max(caps.focalLengthMm * 7.2, 24.0)
@@ -153,19 +143,14 @@ object ExposurePhysics {
         val frameCount: Int
 
         when {
-            // 1. Bright Sunlight / Outdoor Daylight — extreme fast shutter & low ISO (prevents white blowout!)
             measuredEv >= 11.5 -> {
                 captureModeLabel = "SUNLIGHT"
-                // Sunny 16 / high-speed anti-blowout shutter scaled against metered exposure
-                val fastDay = min(meteredSec * 0.75, 1.0 / 1000.0)
-                frameSec = fastDay.coerceIn(safeMinSec, 1.0 / 250.0)
+                frameSec = min(meteredSec * 0.75, 1.0 / 1000.0).coerceIn(safeMinSec, 1.0 / 250.0)
                 desiredIso = caps.minIso
-                // Zero or slightly negative lift to protect skies/clouds
                 residualLiftStops = if (d > 0.75f) 0.15 else -0.25
                 frameCount = if (d > 0.6f) 2 else 1
             }
 
-            // 2. Normal Daylight / Bright Indoor — crisp shutter, min-to-low ISO, subtle HDR stack
             measuredEv >= 5.5 -> {
                 captureModeLabel = "DAYLIGHT"
                 frameSec = meteredSec.coerceIn(safeMinSec, 1.0 / 60.0)
@@ -175,7 +160,6 @@ object ExposurePhysics {
                 frameCount = if (measuredEv >= 8.5) 2 else 4
             }
 
-            // 3. Ultra-Dark / Very Low Light — Fast anti-blur shutter + up to 400 streaming frames
             measuredEv <= 1.5 || oneThirdMaxSec > handheldRuleSec * 1.6 -> {
                 captureModeLabel = "FAST BURST"
                 val fastTarget = when {
@@ -184,7 +168,7 @@ object ExposurePhysics {
                     measuredEv > -0.5 -> 1.0 / 30.0
                     else -> 1.0 / 50.0
                 }
-                frameSec = fastTarget.coerceIn(safeMinSec, maxDevSec.coerceAtLeast(safeMinSec))
+                frameSec = fastTarget.coerceIn(safeMinSec, maxDevSec)
                 val isoRatio = lerp(0.70, 0.95, d.toDouble())
                 desiredIso = (caps.minIso + (caps.maxIso - caps.minIso) * isoRatio).roundToInt()
                     .coerceIn(caps.minIso, caps.maxIso)
@@ -203,12 +187,11 @@ object ExposurePhysics {
                 frameCount = rawN.coerceIn(4, MAX_AUTO_SAMPLES)
             }
 
-            // 4. Classic Lumia 1/3 Max Shutter Low-Light Mode
             else -> {
                 captureModeLabel = "1/3 MAX"
                 frameSec = oneThirdMaxSec
                     .coerceAtMost(max(handheldRuleSec, min(oneThirdMaxSec, 0.35)))
-                    .coerceIn(safeMinSec, maxDevSec.coerceAtLeast(safeMinSec))
+                    .coerceIn(safeMinSec, maxDevSec)
                 val isoRatio = lerp(0.55, 0.85, d.toDouble())
                 desiredIso = (caps.minIso + (caps.maxIso - caps.minIso) * isoRatio).roundToInt()
                     .coerceIn(caps.minIso, caps.maxIso)
