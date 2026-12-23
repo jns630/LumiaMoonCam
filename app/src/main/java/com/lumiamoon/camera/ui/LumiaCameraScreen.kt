@@ -17,8 +17,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -38,12 +40,23 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 
 private val MetroBlack = Color(0xFF000000)
-private val MetroSurface = Color(0xD90D0D0D)
+private val MetroSurface = Color(0xDE0D0D0D)
+private val ZoneBlue = Color(0xFF1B6CE2)
 private val LumiaCyan = Color(0xFF1BA1E2)
 private val LumiaAmber = Color(0xFFF0A30A)
+private val AstroRed = Color(0xFFE51400)
 private val LumiaGreen = Color(0xFF60A917)
 private val MetroWhite = Color(0xFFFFFFFF)
 private val MetroMuted = Color(0xFFAAAAAA)
+
+private fun zoneColorFor(dream: Float): Color {
+    val d = dream.coerceIn(0f, 1f)
+    return when {
+        d < 0.35f -> lerp(ZoneBlue, LumiaCyan, d / 0.35f)
+        d < 0.70f -> lerp(LumiaCyan, LumiaAmber, (d - 0.35f) / 0.35f)
+        else -> lerp(LumiaAmber, AstroRed, (d - 0.70f) / 0.30f)
+    }
+}
 
 @Composable
 fun LumiaCameraScreen(
@@ -71,11 +84,20 @@ fun LumiaCameraScreen(
 ) {
     var focusPoint by remember { mutableStateOf<Offset?>(null) }
     var viewSize by remember { mutableStateOf(IntSize.Zero) }
+    var lastChanged by remember { mutableStateOf("") }
+    val activeZoneColor = zoneColorFor(dreamFactor)
 
     LaunchedEffect(focusPoint) {
         if (focusPoint != null) {
             delay(1100)
             focusPoint = null
+        }
+    }
+
+    LaunchedEffect(lastChanged) {
+        if (lastChanged.isNotEmpty()) {
+            delay(1800)
+            lastChanged = ""
         }
     }
 
@@ -101,24 +123,23 @@ fun LumiaCameraScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        // Tap-to-focus Lumia reticle
         focusPoint?.let { pt ->
             Box(
                 modifier = Modifier
                     .offset { IntOffset((pt.x - 36).roundToInt(), (pt.y - 36).roundToInt()) }
                     .size(72.dp)
-                    .border(1.5.dp, LumiaCyan, RoundedCornerShape(2.dp))
+                    .border(1.5.dp, activeZoneColor, RoundedCornerShape(2.dp))
             )
         }
 
-        // Top Metro Telemetry Strip (safe-area aware)
+        // Top Metro Telemetry Strip with live highlight of changed parameter
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.TopCenter)
                 .background(MetroSurface)
                 .statusBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -127,16 +148,16 @@ fun LumiaCameraScreen(
             ) {
                 Text(
                     text = "LUMIA MOON // ${capabilities.hardwareLevelLabel}",
-                    color = LumiaCyan,
+                    color = activeZoneColor,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.2.sp
+                    letterSpacing = 1.1.sp
                 )
                 val badgeColor = when (plan.captureModeLabel) {
                     "SUNLIGHT" -> LumiaGreen
                     "DAYLIGHT" -> LumiaCyan
                     "FAST BURST" -> LumiaAmber
-                    "MANUAL" -> MetroWhite
+                    "MANUAL" -> AstroRed
                     else -> MetroMuted
                 }
                 Text(
@@ -152,24 +173,34 @@ fun LumiaCameraScreen(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                HudMetric("SHUTTER", formatShutter(plan.frameExposureSec))
-                HudMetric("ISO", "${plan.targetIso}")
-                HudMetric("SAMPLES", "${plan.frameCount}x")
-                HudMetric("TOTAL", "${"%.2f".format(plan.totalExposureSec)}s")
+                HudMetric("SHUTTER", formatShutter(plan.frameExposureSec), highlight = lastChanged == "SHUTTER")
+                HudMetric("ISO", "${plan.targetIso}", highlight = lastChanged == "ISO")
+                HudMetric("SAMPLES", "${plan.frameCount}x", highlight = lastChanged == "SAMPLES")
+                HudMetric("TOTAL", "${"%.2f".format(plan.totalExposureSec)}s", highlight = lastChanged == "SHUTTER" || lastChanged == "SAMPLES")
                 val evPrefix = if (plan.evLiftStops >= 0) "+" else ""
-                HudMetric("LIFT", "$evPrefix${"%.1f".format(plan.evLiftStops)} EV")
-                HudMetric("SNR+", "+${"%.1f".format(plan.snrGainDb)}dB")
+                HudMetric("LIFT", "$evPrefix${"%.1f".format(plan.evLiftStops)} EV", highlight = lastChanged == "EV" || lastChanged == "DREAM")
+                HudMetric("SNR+", "+${"%.1f".format(plan.snrGainDb)}dB", highlight = lastChanged == "SAMPLES")
+            }
+            if (lastChanged.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "ADJUSTING: $lastChanged (live)",
+                    color = activeZoneColor,
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold
+                )
             }
         }
 
-        // Bottom Controls (safe-area aware)
+        // Bottom Controls
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
                 .background(MetroSurface)
                 .navigationBarsPadding()
-                .padding(horizontal = 18.dp, vertical = 12.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             if (isCapturing || statusText.isNotEmpty()) {
@@ -183,7 +214,7 @@ fun LumiaCameraScreen(
                     Spacer(modifier = Modifier.height(5.dp))
                     LinearProgressIndicator(
                         progress = { progress.coerceIn(0f, 1f) },
-                        color = LumiaCyan,
+                        color = activeZoneColor,
                         trackColor = Color(0xFF222222),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -200,14 +231,14 @@ fun LumiaCameraScreen(
                 ModeChip(
                     label = "AUTO PILOT",
                     active = !manual.enabled,
-                    activeColor = LumiaCyan,
+                    activeColor = ZoneBlue,
                     modifier = Modifier.weight(1f),
                     onClick = { onManualChange(manual.copy(enabled = false)) }
                 )
                 ModeChip(
                     label = "MANUAL",
                     active = manual.enabled,
-                    activeColor = LumiaAmber,
+                    activeColor = AstroRed,
                     modifier = Modifier.weight(1f),
                     onClick = {
                         onManualChange(
@@ -223,6 +254,7 @@ fun LumiaCameraScreen(
                 )
             }
 
+            // Full Manual Controls with exact - / + fine-step nudge buttons
             AnimatedVisibility(visible = manual.enabled) {
                 val minSec = (capabilities.minExposureNs / 1_000_000_000.0).coerceAtLeast(1.0 / 16000.0)
                 val maxSec = (capabilities.maxExposureNs / 1_000_000_000.0).coerceAtLeast(minSec * 2)
@@ -232,43 +264,108 @@ fun LumiaCameraScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 8.dp)
+                        .padding(top = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    CompactSlider(
+                    CompactNudgeSlider(
                         label = "SHUTTER",
                         valueText = formatShutter(manual.shutterSec),
                         value = shutterPos,
+                        highlighted = lastChanged == "SHUTTER",
+                        accentColor = activeZoneColor,
+                        onMinus = {
+                            val next = (manual.shutterSec / 2.0.pow(1.0 / 3.0)).coerceIn(minSec, maxSec)
+                            lastChanged = "SHUTTER"
+                            onManualChange(manual.copy(shutterSec = next))
+                        },
+                        onPlus = {
+                            val next = (manual.shutterSec * 2.0.pow(1.0 / 3.0)).coerceIn(minSec, maxSec)
+                            lastChanged = "SHUTTER"
+                            onManualChange(manual.copy(shutterSec = next))
+                        },
                         onValueChange = { frac ->
                             val newSec = minSec * (maxSec / minSec).pow(frac.toDouble())
+                            lastChanged = "SHUTTER"
                             onManualChange(manual.copy(shutterSec = newSec))
                         }
                     )
-                    CompactSlider(
+                    CompactNudgeSlider(
                         label = "ISO",
                         valueText = "${manual.iso}",
                         value = ((manual.iso - capabilities.minIso).toFloat() /
                                 maxOf(1, capabilities.maxIso - capabilities.minIso)).coerceIn(0f, 1f),
+                        highlighted = lastChanged == "ISO",
+                        accentColor = activeZoneColor,
+                        onMinus = {
+                            val step = if (manual.iso > 800) 100 else 50
+                            val next = (manual.iso - step).coerceIn(capabilities.minIso, capabilities.maxIso)
+                            lastChanged = "ISO"
+                            onManualChange(manual.copy(iso = next))
+                        },
+                        onPlus = {
+                            val step = if (manual.iso >= 800) 100 else 50
+                            val next = (manual.iso + step).coerceIn(capabilities.minIso, capabilities.maxIso)
+                            lastChanged = "ISO"
+                            onManualChange(manual.copy(iso = next))
+                        },
                         onValueChange = { frac ->
                             val iso = (capabilities.minIso +
                                     (capabilities.maxIso - capabilities.minIso) * frac).roundToInt()
+                            lastChanged = "ISO"
                             onManualChange(manual.copy(iso = iso))
                         }
                     )
-                    CompactSlider(
+                    CompactNudgeSlider(
                         label = "SAMPLES",
                         valueText = "${manual.frameCount}x",
                         value = (ln(manual.frameCount.coerceIn(1, 10_000).toDouble()) / ln(10_000.0)).toFloat().coerceIn(0f, 1f),
+                        highlighted = lastChanged == "SAMPLES",
+                        accentColor = activeZoneColor,
+                        onMinus = {
+                            val n = manual.frameCount
+                            val step = when {
+                                n > 1000 -> 100
+                                n > 100 -> 25
+                                n > 20 -> 5
+                                else -> 1
+                            }
+                            lastChanged = "SAMPLES"
+                            onManualChange(manual.copy(frameCount = (n - step).coerceIn(1, 10_000)))
+                        },
+                        onPlus = {
+                            val n = manual.frameCount
+                            val step = when {
+                                n >= 1000 -> 100
+                                n >= 100 -> 25
+                                n >= 20 -> 5
+                                else -> 1
+                            }
+                            lastChanged = "SAMPLES"
+                            onManualChange(manual.copy(frameCount = (n + step).coerceIn(1, 10_000)))
+                        },
                         onValueChange = { frac ->
                             val n = (10_000.0.pow(frac.toDouble())).roundToInt().coerceIn(1, 10_000)
+                            lastChanged = "SAMPLES"
                             onManualChange(manual.copy(frameCount = n))
                         }
                     )
-                    CompactSlider(
+                    CompactNudgeSlider(
                         label = "EV LIFT",
                         valueText = "${if (manual.evLiftStops >= 0) "+" else ""}${"%.1f".format(manual.evLiftStops)}",
                         value = ((manual.evLiftStops + 2.5) / 10.0).toFloat().coerceIn(0f, 1f),
+                        highlighted = lastChanged == "EV",
+                        accentColor = activeZoneColor,
+                        onMinus = {
+                            lastChanged = "EV"
+                            onManualChange(manual.copy(evLiftStops = (manual.evLiftStops - 0.1).coerceIn(-2.5, 7.5)))
+                        },
+                        onPlus = {
+                            lastChanged = "EV"
+                            onManualChange(manual.copy(evLiftStops = (manual.evLiftStops + 0.1).coerceIn(-2.5, 7.5)))
+                        },
                         onValueChange = { frac ->
                             val ev = -2.5 + frac * 10.0
+                            lastChanged = "EV"
                             onManualChange(manual.copy(evLiftStops = ev))
                         }
                     )
@@ -277,46 +374,64 @@ fun LumiaCameraScreen(
 
             Spacer(modifier = Modifier.height(6.dp))
 
+            // Blue (Realism) -> Red (Astro/Dream) Zone Slider
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "REALISM",
-                    color = if (dreamFactor < 0.35f) LumiaCyan else MetroMuted,
-                    fontSize = 11.sp,
+                    text = "BLUE ZONE",
+                    color = if (dreamFactor < 0.35f) ZoneBlue else MetroMuted,
+                    fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.sp
+                    letterSpacing = 0.8.sp
                 )
                 Text(
                     text = dreamLabel(dreamFactor, plan.isDaylightScene, astroMode, catVisionMode),
-                    color = MetroWhite,
+                    color = activeZoneColor,
                     fontSize = 12.sp,
-                    fontWeight = FontWeight.Light
+                    fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = "DREAM",
-                    color = if (dreamFactor > 0.65f) LumiaAmber else MetroMuted,
-                    fontSize = 11.sp,
+                    text = "RED ZONE",
+                    color = if (dreamFactor >= 0.70f) AstroRed else MetroMuted,
+                    fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.sp
+                    letterSpacing = 0.8.sp
                 )
             }
 
+            // Continuous Blue -> Cyan -> Amber -> Red gradient zone bar
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .padding(top = 2.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(
+                        Brush.horizontalGradient(
+                            colors = listOf(ZoneBlue, LumiaCyan, LumiaAmber, AstroRed)
+                        )
+                    )
+            )
+
             Slider(
                 value = dreamFactor,
-                onValueChange = onDreamChange,
+                onValueChange = {
+                    lastChanged = "DREAM"
+                    onDreamChange(it)
+                },
                 valueRange = 0f..1f,
                 colors = SliderDefaults.colors(
-                    thumbColor = if (dreamFactor > 0.5f) LumiaAmber else LumiaCyan,
-                    activeTrackColor = if (dreamFactor > 0.5f) LumiaAmber else LumiaCyan,
-                    inactiveTrackColor = Color(0xFF333333)
+                    thumbColor = activeZoneColor,
+                    activeTrackColor = activeZoneColor,
+                    inactiveTrackColor = Color(0xFF2B2B2B)
                 ),
                 modifier = Modifier.fillMaxWidth()
             )
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(4.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -343,8 +458,8 @@ fun LumiaCameraScreen(
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(2.dp))
-                            .background(if (astroMode) Color(0xFFE51400) else Color.Transparent)
-                            .border(1.dp, if (astroMode) Color(0xFFE51400) else MetroMuted, RoundedCornerShape(2.dp))
+                            .background(if (astroMode) AstroRed else Color.Transparent)
+                            .border(1.dp, if (astroMode) AstroRed else MetroMuted, RoundedCornerShape(2.dp))
                             .clickable { onToggleAstro() }
                             .padding(horizontal = 9.dp, vertical = 4.dp)
                     ) {
@@ -378,10 +493,10 @@ fun LumiaCameraScreen(
                     modifier = Modifier
                         .size(72.dp)
                         .clip(CircleShape)
-                        .border(3.dp, if (isCapturing) LumiaAmber else MetroWhite, CircleShape)
+                        .border(3.dp, if (isCapturing) AstroRed else activeZoneColor, CircleShape)
                         .padding(6.dp)
                         .clip(CircleShape)
-                        .background(if (isCapturing) LumiaAmber else MetroWhite)
+                        .background(if (isCapturing) AstroRed else MetroWhite)
                         .clickable {
                             if (isCapturing) onCancelClick() else onCaptureClick()
                         },
@@ -439,7 +554,7 @@ private fun ModeChip(
     ) {
         Text(
             text = label,
-            color = if (active) MetroBlack else MetroWhite,
+            color = MetroWhite,
             fontSize = 11.sp,
             fontWeight = FontWeight.Bold,
             letterSpacing = 0.8.sp
@@ -448,10 +563,14 @@ private fun ModeChip(
 }
 
 @Composable
-private fun CompactSlider(
+private fun CompactNudgeSlider(
     label: String,
     valueText: String,
     value: Float,
+    highlighted: Boolean,
+    accentColor: Color,
+    onMinus: () -> Unit,
+    onPlus: () -> Unit,
     onValueChange: (Float) -> Unit
 ) {
     Row(
@@ -460,41 +579,69 @@ private fun CompactSlider(
     ) {
         Text(
             text = label,
-            color = MetroMuted,
+            color = if (highlighted) accentColor else MetroMuted,
             fontSize = 10.sp,
+            fontWeight = if (highlighted) FontWeight.Bold else FontWeight.Normal,
             fontFamily = FontFamily.Monospace,
-            modifier = Modifier.width(62.dp)
+            modifier = Modifier.width(52.dp)
         )
+        Box(
+            modifier = Modifier
+                .size(26.dp)
+                .border(1.dp, MetroMuted, RoundedCornerShape(2.dp))
+                .clickable { onMinus() },
+            contentAlignment = Alignment.Center
+        ) {
+            Text("-", color = MetroWhite, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+        }
         Slider(
             value = value,
             onValueChange = onValueChange,
             valueRange = 0f..1f,
             colors = SliderDefaults.colors(
-                thumbColor = LumiaAmber,
-                activeTrackColor = LumiaAmber,
+                thumbColor = if (highlighted) accentColor else LumiaAmber,
+                activeTrackColor = if (highlighted) accentColor else LumiaAmber,
                 inactiveTrackColor = Color(0xFF333333)
             ),
             modifier = Modifier
                 .weight(1f)
-                .height(28.dp)
+                .height(26.dp)
+                .padding(horizontal = 4.dp)
         )
+        Box(
+            modifier = Modifier
+                .size(26.dp)
+                .border(1.dp, MetroMuted, RoundedCornerShape(2.dp))
+                .clickable { onPlus() },
+            contentAlignment = Alignment.Center
+        ) {
+            Text("+", color = MetroWhite, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+        }
+        Spacer(modifier = Modifier.width(6.dp))
         Text(
             text = valueText,
-            color = MetroWhite,
+            color = if (highlighted) accentColor else MetroWhite,
             fontSize = 11.sp,
+            fontWeight = if (highlighted) FontWeight.Bold else FontWeight.Normal,
             fontFamily = FontFamily.Monospace,
-            modifier = Modifier.width(56.dp)
+            modifier = Modifier.width(52.dp)
         )
     }
 }
 
 @Composable
-private fun HudMetric(label: String, value: String) {
+private fun HudMetric(label: String, value: String, highlight: Boolean = false) {
     Column(horizontalAlignment = Alignment.Start) {
-        Text(text = label, color = MetroMuted, fontSize = 9.sp, letterSpacing = 0.6.sp)
+        Text(
+            text = label,
+            color = if (highlight) AstroRed else MetroMuted,
+            fontSize = 9.sp,
+            fontWeight = if (highlight) FontWeight.Bold else FontWeight.Normal,
+            letterSpacing = 0.6.sp
+        )
         Text(
             text = value,
-            color = MetroWhite,
+            color = if (highlight) LumiaAmber else MetroWhite,
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
             fontFamily = FontFamily.Monospace
