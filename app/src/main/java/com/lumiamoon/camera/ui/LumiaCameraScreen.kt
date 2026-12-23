@@ -53,6 +53,7 @@ fun LumiaCameraScreen(
     manual: ManualSettings,
     saveFits: Boolean,
     astroMode: Boolean,
+    catVisionMode: Boolean,
     isCapturing: Boolean,
     statusText: String,
     progress: Float,
@@ -61,6 +62,7 @@ fun LumiaCameraScreen(
     onManualChange: (ManualSettings) -> Unit,
     onToggleFits: () -> Unit,
     onToggleAstro: () -> Unit,
+    onToggleCatVision: () -> Unit,
     onCaptureClick: () -> Unit,
     onCancelClick: () -> Unit,
     onTapToFocus: (Float, Float) -> Unit,
@@ -288,7 +290,7 @@ fun LumiaCameraScreen(
                     letterSpacing = 1.sp
                 )
                 Text(
-                    text = dreamLabel(dreamFactor, plan.isDaylightScene, astroMode),
+                    text = dreamLabel(dreamFactor, plan.isDaylightScene, astroMode, catVisionMode),
                     color = MetroWhite,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Light
@@ -321,21 +323,37 @@ fun LumiaCameraScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(2.dp))
-                            .background(if (astroMode) LumiaAmber else Color.Transparent)
-                            .border(1.dp, if (astroMode) LumiaAmber else MetroMuted, RoundedCornerShape(2.dp))
-                            .clickable { onToggleAstro() }
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                            .background(if (catVisionMode) LumiaGreen else Color.Transparent)
+                            .border(1.dp, if (catVisionMode) LumiaGreen else MetroMuted, RoundedCornerShape(2.dp))
+                            .clickable { onToggleCatVision() }
+                            .padding(horizontal = 9.dp, vertical = 4.dp)
                     ) {
                         Text(
-                            text = if (astroMode) "ASTRO ON" else "ASTRO OFF",
-                            color = if (astroMode) MetroBlack else MetroWhite,
-                            fontSize = 10.sp,
+                            text = if (catVisionMode) "CAT VISION" else "CAT OFF",
+                            color = if (catVisionMode) MetroBlack else MetroWhite,
+                            fontSize = 9.sp,
                             fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.6.sp
+                            letterSpacing = 0.5.sp
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(if (astroMode) Color(0xFFE51400) else Color.Transparent)
+                            .border(1.dp, if (astroMode) Color(0xFFE51400) else MetroMuted, RoundedCornerShape(2.dp))
+                            .clickable { onToggleAstro() }
+                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = if (astroMode) "ASTRO RED" else "ASTRO OFF",
+                            color = MetroWhite,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.5.sp
                         )
                     }
                     Box(
@@ -344,14 +362,14 @@ fun LumiaCameraScreen(
                             .background(if (saveFits) LumiaCyan else Color.Transparent)
                             .border(1.dp, if (saveFits) LumiaCyan else MetroMuted, RoundedCornerShape(2.dp))
                             .clickable { onToggleFits() }
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                            .padding(horizontal = 9.dp, vertical = 4.dp)
                     ) {
                         Text(
                             text = if (saveFits) "FITS ON" else "JPG ONLY",
                             color = MetroWhite,
-                            fontSize = 10.sp,
+                            fontSize = 9.sp,
                             fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.6.sp
+                            letterSpacing = 0.5.sp
                         )
                     }
                 }
@@ -489,7 +507,13 @@ private fun formatShutter(sec: Double): String {
     else "1/${maxOf(1, (1.0 / sec).toInt())}s"
 }
 
-private fun dreamLabel(d: Float, isDaylight: Boolean, astro: Boolean): String = if (astro) {
+private fun dreamLabel(d: Float, isDaylight: Boolean, astro: Boolean, catVision: Boolean): String = if (catVision) {
+    when {
+        astro -> "Cat+Astro Light (${(d * 100).toInt()}%)"
+        d < 0.45f -> "Cat Tapetum (${(d * 100).toInt()}%)"
+        else -> "Pure Light Field (${(d * 100).toInt()}%)"
+    }
+} else if (astro) {
     when {
         d < 0.25f -> "True Sky (${(d * 100).toInt()}%)"
         d < 0.60f -> "Deep Nebula (${(d * 100).toInt()}%)"

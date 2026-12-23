@@ -160,6 +160,7 @@ class StreamingStacker {
         dreamFactor: Float,
         isDaylightScene: Boolean = false,
         astroMode: Boolean = false,
+        catVisionMode: Boolean = false,
         rotationDegrees: Int = 0
     ): StackResult {
         val rgb = checkNotNull(sumRgb) { "No frames accumulated" }
@@ -173,20 +174,27 @@ class StreamingStacker {
             linearMaster[i3 + 2] = rgb[i3 + 2] * inv
         }
 
-        val rawBitmap = if (astroMode) {
-            ImageStacker.developAstroMaster(
+        val d = dreamFactor.coerceIn(0f, 1f)
+        val rawBitmap = when {
+            catVisionMode -> ImageStacker.developCatVisionMaster(
                 linear = linearMaster,
                 w = width,
                 h = height,
-                dream = dreamFactor.coerceIn(0f, 1f)
+                dream = d,
+                astroPreClean = astroMode
             )
-        } else {
-            ImageStacker.developMaster(
+            astroMode -> ImageStacker.developAstroMaster(
+                linear = linearMaster,
+                w = width,
+                h = height,
+                dream = d
+            )
+            else -> ImageStacker.developMaster(
                 linear = linearMaster,
                 w = width,
                 h = height,
                 evLiftStops = evLiftStops,
-                dream = dreamFactor.coerceIn(0f, 1f),
+                dream = d,
                 isDaylight = isDaylightScene
             )
         }
@@ -273,6 +281,32 @@ object ImageStacker {
         dream: Float
     ): Bitmap {
         val count = w * h
+
+        // Measure actual stacked linear median luminance to detect night sky vs bright daylight/indoors
+        val lumaSamples = ArrayList<Float>(512)
+        val lumaStep = max(1, count / 512)
+        var li = 0
+        while (li < count) {
+            val i3 = li * 3
+            lumaSamples.add(0.2126f * linear[i3] + 0.7152f * linear[i3 + 1] + 0.0722f * linear[i3 + 2])
+            li += lumaStep
+        }
+        lumaSamples.sort()
+        val medianLinear = if (lumaSamples.isNotEmpty()) lumaSamples[lumaSamples.size / 2] else 0.01f
+
+        // If the stacked master is already bright (indoor/daylight), run highlight-safe HDR instead of
+        // aggressive 8x8 tile subtraction + 85x deep-sky MTF stretch (which causes rainbow fringes & blowouts).
+        if (medianLinear >= 0.035f) {
+            return developMaster(
+                linear = linear,
+                w = w,
+                h = h,
+                evLiftStops = 0.0,
+                dream = dream * 0.65f,
+                isDaylight = true
+            )
+        }
+
         val work = linear.copyOf()
 
         // Step 1: Hot-pixel killer (replaces dark frames)
@@ -447,6 +481,120 @@ object ImageStacker {
                         addStarSpikes(out, w, h, x, y, spikeLen, spikeStrength)
                     }
                 }
+            }
+        }
+
+        return encodeLinearArrayToBitmap(out, w, h)
+    }
+
+    /**
+     * Cat Vision / Light-Convergence Telescope Mode (usable in both Night & Astro Red Zone):
+     * Models feline tapetum lucidum (~2x effective rod reflection at 500 nm) + human mesopic vision,
+     * converging shadows smoothly toward pure radiant light with soft highlight preservation.
+     */
+    internal fun developCatVisionMaster(
+        linear: FloatArray,
+        w: Int,
+        h: Int,
+        dream: Float,
+        astroPreClean: Boolean
+    ): Bitmap {
+        val count = w * h
+        val work = linear.copyOf()
+
+        // Measure real median luminance so bright daylight stays clean & luminous without blowing out
+        val lumaSamples = ArrayList<Float>(512)
+        val lumaStep = max(1, count / 512)
+        var li = 0
+        while (li < count) {
+            val i3 = li * 3
+            lumaSamples.add(0.2126f * work[i3] + 0.7152f * work[i3 + 1] + 0.0722f * work[i3 + 2])
+            li += lumaStep
+        }
+        lumaSamples.sort()
+        val med = if (lumaSamples.isNotEmpty()) lumaSamples[lumaSamples.size / 2] else 0.01f
+        val isDark = med < 0.05f
+
+        // Hot-pixel suppression when paired with Astro or in dark night scenes
+        if (astroPreClean || isDark) {
+            for (y in 1 until h - 1) {
+                for (x in 1 until w - 1) {
+                    val i3 = (y * w + x) * 3
+                    val cL = 0.2126f * work[i3] + 0.7152f * work[i3 + 1] + 0.0722f * work[i3 + 2]
+                    val n1 = ((y - 1) * w + x) * 3
+                    val n2 = ((y + 1) * w + x) * 3
+                    val n3 = (y * w + (x - 1)) * 3
+                    val n4 = (y * w + (x + 1)) * 3
+                    val avgR = (work[n1] + work[n2] + work[n3] + work[n4]) * 0.25f
+                    val avgG = (work[n1 + 1] + work[n2 + 1] + work[n3 + 1] + work[n4 + 1]) * 0.25f
+                    val avgB = (work[n1 + 2] + work[n2 + 2] + work[n3 + 2] + work[n4 + 2]) * 0.25f
+                    val avgL = 0.2126f * avgR + 0.7152f * avgG + 0.0722f * avgB
+                    if (cL > avgL + 0.25f && avgL < 0.16f) {
+                        work[i3] = avgR; work[i3 + 1] = avgG; work[i3 + 2] = avgB
+                    }
+                }
+            }
+        }
+
+        // Photon-convergence curve: lifts every dark tone smoothly toward radiant light
+        val gain = if (isDark) (10f + 28f * dream) else (1.15f + 1.35f * dream)
+        val norm = asinh(gain)
+        val out = FloatArray(count * 3)
+
+        for (i in 0 until count) {
+            val i3 = i * 3
+            val r = work[i3]
+            val g = work[i3 + 1]
+            val b = work[i3 + 2]
+
+            // Feline tapetum lucidum + human mesopic sensitivity (peaks around ~500 nm cyan-emerald)
+            val rodSignal = 0.18f * r + 0.62f * g + 0.20f * b
+            val lum = if (isDark) {
+                (asinh(rodSignal * gain) / norm).coerceIn(0f, 1f)
+            } else {
+                // Daylight light-convergence: gentle luminous lift with soft shoulder
+                val lIn = 0.2126f * r + 0.7152f * g + 0.0722f * b
+                (asinh(lIn * gain) / norm).coerceIn(0f, 1f)
+            }
+
+            // Everything converges softly toward luminous light (zero dead-black crush)
+            val lightFloor = if (isDark) 0.04f + 0.14f * dream else 0.02f + 0.06f * dream
+            val convLum = (lightFloor + lum * (1f - lightFloor)).coerceIn(0f, 1f)
+
+            // Blend natural human hue with luminous tapetum gold/cyan radiance
+            val origLum = max(1e-5f, 0.2126f * r + 0.7152f * g + 0.0722f * b)
+            val hr = (r / origLum * convLum).coerceIn(0f, 1f)
+            val hg = (g / origLum * convLum).coerceIn(0f, 1f)
+            val hb = (b / origLum * convLum).coerceIn(0f, 1f)
+
+            val radMix = (if (astroPreClean) 0.45f else 0.30f) + 0.35f * dream
+            val radR = (convLum * (if (astroPreClean) 1.08f else 0.94f)).coerceIn(0f, 1f)
+            val radG = (convLum * 1.04f).coerceIn(0f, 1f)
+            val radB = (convLum * (if (astroPreClean) 0.92f else 1.08f)).coerceIn(0f, 1f)
+
+            out[i3] = (hr * (1f - radMix) + radR * radMix).coerceIn(0f, 1f)
+            out[i3 + 1] = (hg * (1f - radMix) + radG * radMix).coerceIn(0f, 1f)
+            out[i3 + 2] = (hb * (1f - radMix) + radB * radMix).coerceIn(0f, 1f)
+        }
+
+        // Ethereal light-halo convergence pass (everything radiates & merges softly into light)
+        val haloMix = 0.22f + 0.32f * dream
+        val copy = out.copyOf()
+        for (y in 1 until h - 1) {
+            for (x in 1 until w - 1) {
+                val idx = (y * w + x) * 3
+                var sr = 0f; var sg = 0f; var sb = 0f
+                for (ky in -1..1) {
+                    for (kx in -1..1) {
+                        val ni = ((y + ky) * w + (x + kx)) * 3
+                        sr += copy[ni]; sg += copy[ni + 1]; sb += copy[ni + 2]
+                    }
+                }
+                sr /= 9f; sg /= 9f; sb /= 9f
+                // Blend upward toward soft radiant bloom (never darkens highlights)
+                out[idx] = max(copy[idx], copy[idx] * (1f - haloMix) + sr * haloMix).coerceIn(0f, 1f)
+                out[idx + 1] = max(copy[idx + 1], copy[idx + 1] * (1f - haloMix) + sg * haloMix).coerceIn(0f, 1f)
+                out[idx + 2] = max(copy[idx + 2], copy[idx + 2] * (1f - haloMix) + sb * haloMix).coerceIn(0f, 1f)
             }
         }
 

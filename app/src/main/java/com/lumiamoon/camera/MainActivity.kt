@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
+import android.view.Surface
 import android.view.TextureView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -42,6 +43,7 @@ class MainActivity : ComponentActivity() {
     private var manualSettings = mutableStateOf(ManualSettings(enabled = false))
     private var saveFits = mutableStateOf(true)
     private var astroMode = mutableStateOf(false)
+    private var catVisionMode = mutableStateOf(false)
     private var isCapturing = mutableStateOf(false)
     private var statusText = mutableStateOf("")
     private var progress = mutableStateOf(0f)
@@ -132,6 +134,7 @@ class MainActivity : ComponentActivity() {
                     manual = manualSettings.value,
                     saveFits = saveFits.value,
                     astroMode = astroMode.value,
+                    catVisionMode = catVisionMode.value,
                     isCapturing = isCapturing.value,
                     statusText = statusText.value,
                     progress = progress.value,
@@ -140,6 +143,7 @@ class MainActivity : ComponentActivity() {
                     onManualChange = { manualSettings.value = it },
                     onToggleFits = { saveFits.value = !saveFits.value },
                     onToggleAstro = { astroMode.value = !astroMode.value },
+                    onToggleCatVision = { catVisionMode.value = !catVisionMode.value },
                     onCaptureClick = { startStackedCapture(plan) },
                     onCancelClick = {
                         cameraController.requestCancelBurst()
@@ -221,6 +225,14 @@ class MainActivity : ComponentActivity() {
                     return@launch
                 }
 
+                val displayRotDeg = when (windowManager.defaultDisplay?.rotation) {
+                    Surface.ROTATION_90 -> 90
+                    Surface.ROTATION_180 -> 180
+                    Surface.ROTATION_270 -> 270
+                    else -> 0
+                }
+                val finalRotation = (cameraController.capabilities.sensorOrientation - displayRotDeg + 360) % 360
+
                 statusText.value = "Developing ${stacker.framesAccumulated}x linear master..."
                 val result = withContext(Dispatchers.Default) {
                     stacker.finalize(
@@ -228,7 +240,8 @@ class MainActivity : ComponentActivity() {
                         dreamFactor = dreamFactor.value,
                         isDaylightScene = plan.isDaylightScene && !manualSettings.value.enabled,
                         astroMode = astroMode.value,
-                        rotationDegrees = cameraController.capabilities.sensorOrientation
+                        catVisionMode = catVisionMode.value,
+                        rotationDegrees = finalRotation
                     )
                 }
 
@@ -252,7 +265,7 @@ class MainActivity : ComponentActivity() {
                 lastThumbnail.value = result.finalBitmap
                 lastSavedUri.value = savedUri
                 progress.value = 1f
-                val tag = if (astroMode.value) "ASTRO " else ""
+                val tag = (if (catVisionMode.value) "CAT " else "") + (if (astroMode.value) "ASTRO " else "")
                 statusText.value = if (saveFits.value) {
                     "Saved ${tag}JPG + FITS (${result.stackedFrameCount}x)"
                 } else {
