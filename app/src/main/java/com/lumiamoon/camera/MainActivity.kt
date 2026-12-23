@@ -211,10 +211,11 @@ class MainActivity : ComponentActivity() {
                     )
                     runOnUiThread {
                         progress.value = (done.toFloat() / total) * 0.90f
+                        val nrX = kotlin.math.sqrt(done.toDouble())
                         statusText.value = if (total == 1) {
                             "Developing photo..."
                         } else {
-                            "${plan.captureModeLabel}: $done/$total @ ${"%.1f".format(fps)} fps"
+                            "${plan.captureModeLabel}: $done/$total @ ${"%.1f".format(fps)} fps (NR ${"%.1f".format(nrX)}x)"
                         }
                     }
                 }

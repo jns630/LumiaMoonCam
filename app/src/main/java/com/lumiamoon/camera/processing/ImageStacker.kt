@@ -396,10 +396,11 @@ object ImageStacker {
             }
         }
 
-        // Step 3: Deep-Sky Adaptive asinh + MTF Stretch
-        val stretchFactor = 14f + 36f * dream
+        // Step 3: VeraLux-aligned Deep-Sky Target Bg (0.12 crisp space -> 0.15 lifted nebula)
+        val targetAstroBg = 0.12f + 0.03f * dream
+        val stretchFactor = (14f + 36f * dream) * (targetAstroBg / 0.135f)
         val asinhNorm = asinh(stretchFactor)
-        val mtfMidtone = 0.24f - 0.08f * dream // pulls faint nebula dust cleanly
+        val mtfMidtone = 0.24f - 0.08f * dream
 
         val stretched = FloatArray(count * 3)
         for (i in 0 until count) {
@@ -611,56 +612,83 @@ object ImageStacker {
     ): Bitmap {
         val count = w * h
 
-        val effectiveLift = if (isDaylight && evLiftStops > 0.0) {
-            evLiftStops * (0.25 + 0.35 * dream)
-        } else if (evLiftStops <= 0.0) {
-            evLiftStops
-        } else {
-            evLiftStops * (0.55 + 0.45 * dream)
+        // Measure linear background anchor (25th percentile) & median luminance for Auto-Calc Log D
+        val lumaSamples = ArrayList<Float>(512)
+        val step = max(1, count / 512)
+        var si = 0
+        while (si < count) {
+            val s3 = si * 3
+            lumaSamples.add(0.2126f * linear[s3] + 0.7152f * linear[s3 + 1] + 0.0722f * linear[s3 + 2])
+            si += step
         }
-        val gain = 2.0.pow(effectiveLift).toFloat()
+        lumaSamples.sort()
+        val anchorBg = if (lumaSamples.isNotEmpty()) {
+            max(0.002f, lumaSamples[(lumaSamples.size * 0.25f).toInt().coerceIn(0, lumaSamples.size - 1)])
+        } else 0.02f
 
-        val rWb = 1.0f + (if (isDaylight) 0.08f else 0.14f) * dream
-        val gWb = 1.0f + 0.02f * dream
-        val bWb = 1.0f - (if (isDaylight) 0.06f else 0.10f) * dream
+        // VeraLux-inspired Target Bg:
+        // - Night mode low dream -> 0.18 (clean bright night)
+        // - Night-to-Daylight high dream -> 0.40 (middle-bright daytime feel!)
+        // - Actual daylight -> preserve native luminance with gentle highlight-safe shoulder
+        val targetBg = when {
+            isDaylight -> (0.34f + 0.06f * dream)
+            else -> (0.16f + 0.28f * dream) // 0.16 (Blue Zone night) -> 0.44 (Red Zone daylight!)
+        }
 
-        val stretchK = 1.5f + 5.5f * dream
-        val normAsinh = asinh(stretchK)
+        // Cool white balance FIRST when lifting night -> daylight to strip orange sodium/terrace cast
+        // (matching VeraLux + Snapseed daylight formula: Temperature -35, Tint -5)
+        val rWb = if (isDaylight) 1.0f + 0.04f * dream else 1.0f - 0.14f * dream
+        val gWb = if (isDaylight) 1.0f + 0.01f * dream else 1.0f - 0.02f * dream
+        val bWb = if (isDaylight) 1.0f - 0.03f * dream else 1.0f + 0.18f * dream
+
+        // Auto-Calc hyperbolic Log D strength with Protect b = 6.0 highlight/lamp recovery
+        val protectB = 6.0f
+        val dStrength = if (isDaylight) {
+            (0.6f + 1.4f * dream)
+        } else {
+            // Solve roughly for asinh(D * anchorBg) / asinh(D) ~= targetBg
+            ((targetBg / anchorBg) * (1.2f + 1.6f * dream)).coerceIn(1.2f, 22.0f)
+        }
+        val normAsinh = asinh(dStrength)
+        val colorGrip = if (isDaylight) 0.80f else (0.95f - 0.12f * dream)
 
         val developed = FloatArray(count * 3)
         for (i in 0 until count) {
             val i3 = i * 3
-            var r = linear[i3] * gain * rWb
-            var g = linear[i3 + 1] * gain * gWb
-            var b = linear[i3 + 2] * gain * bWb
+            val r0 = linear[i3] * rWb
+            val g0 = linear[i3 + 1] * gWb
+            val b0 = linear[i3 + 2] * bWb
 
-            if (isDaylight) {
-                val rrDay = (r * 1.15f) / (1f + r * 1.15f)
-                val ggDay = (g * 1.15f) / (1f + g * 1.15f)
-                val bbDay = (b * 1.15f) / (1f + b * 1.15f)
-                val mix = dream * 0.5f
-                r = r.coerceIn(0f, 1f) * (1f - mix) + rrDay * mix
-                g = g.coerceIn(0f, 1f) * (1f - mix) + ggDay * mix
-                b = b.coerceIn(0f, 1f) * (1f - mix) + bbDay * mix
+            val lum = max(1e-6f, 0.2126f * r0 + 0.7152f * g0 + 0.0722f * b0)
+
+            val stretchedLum = if (isDaylight) {
+                val gain = 2.0.pow((evLiftStops * (0.20 + 0.30 * dream)).coerceIn(-1.5, 1.5)).toFloat()
+                val lG = lum * gain
+                // Gentle filmic shoulder protects bright clouds/sunlight (keeps whites ~1-2%)
+                (lG * (1f + lG / (protectB * protectB))) / (1f + lG * 0.45f)
             } else {
-                val rrReinhard = r / (1f + r)
-                val ggReinhard = g / (1f + g)
-                val bbReinhard = b / (1f + b)
+                // Pure-vector hyperbolic stretch on luminance with Protect b highlight roll-off
+                val s = asinh(lum * dStrength) / normAsinh
+                (s * (1f + s / protectB)) / (1f + s * (1f / protectB))
+            }.coerceIn(0f, 1f)
 
-                val rrAsinh = asinh(r * stretchK) / normAsinh
-                val ggAsinh = asinh(g * stretchK) / normAsinh
-                val bbAsinh = asinh(b * stretchK) / normAsinh
+            // Preserve original chromaticity vector (scaled by Color Grip)
+            val ratio = (stretchedLum / lum).coerceAtMost(24f)
+            var r = (r0 * ratio) * colorGrip + stretchedLum * (1f - colorGrip)
+            var g = (g0 * ratio) * colorGrip + stretchedLum * (1f - colorGrip)
+            var b = (b0 * ratio) * colorGrip + stretchedLum * (1f - colorGrip)
 
-                r = rrReinhard * (1f - dream) + rrAsinh * dream
-                g = ggReinhard * (1f - dream) + ggAsinh * dream
-                b = bbReinhard * (1f - dream) + bbAsinh * dream
-            }
+            // Contrast + saturation punch after cooling WB (prevents foggy washed-out look)
+            val contrast = if (isDaylight) 1.04f else (1.06f + 0.14f * dream)
+            r = ((r - 0.5f) * contrast + 0.5f).coerceIn(0f, 1f)
+            g = ((g - 0.5f) * contrast + 0.5f).coerceIn(0f, 1f)
+            b = ((b - 0.5f) * contrast + 0.5f).coerceIn(0f, 1f)
 
-            val luma = 0.2126f * r + 0.7152f * g + 0.0722f * b
-            val sat = 1.0f + (if (isDaylight) 0.16f else 0.24f) * dream
-            developed[i3] = (luma + (r - luma) * sat).coerceIn(0f, 1f)
-            developed[i3 + 1] = (luma + (g - luma) * sat).coerceIn(0f, 1f)
-            developed[i3 + 2] = (luma + (b - luma) * sat).coerceIn(0f, 1f)
+            val lFinal = 0.2126f * r + 0.7152f * g + 0.0722f * b
+            val sat = if (isDaylight) (1.04f + 0.14f * dream) else (1.08f + 0.20f * dream)
+            developed[i3] = (lFinal + (r - lFinal) * sat).coerceIn(0f, 1f)
+            developed[i3 + 1] = (lFinal + (g - lFinal) * sat).coerceIn(0f, 1f)
+            developed[i3 + 2] = (lFinal + (b - lFinal) * sat).coerceIn(0f, 1f)
         }
 
         val glowMix = if (dream > 0.35f) ((dream - 0.35f) / 0.65f) * (if (isDaylight) 0.16f else 0.26f) else 0f

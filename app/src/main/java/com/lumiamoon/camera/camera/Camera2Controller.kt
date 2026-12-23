@@ -388,6 +388,7 @@ class Camera2Controller(
             addTarget(pSurface)
             addTarget(ySurface)
             set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, targetFpsRange)
+            set(CaptureRequest.CONTROL_AWB_LOCK, true)
             set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
             set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
             if (capabilities.hasOis) {
