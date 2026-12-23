@@ -64,6 +64,12 @@ class Camera2Controller(
     private var lastRGain: Float = 1.6f
     private var lastGGain: Float = 1.0f
     private var lastBGain: Float = 1.5f
+    // Mild default sRGB separation matrix used until Camera2 reports live COLOR_CORRECTION_TRANSFORM
+    private var lastCcm: FloatArray = floatArrayOf(
+        1.55f, -0.45f, -0.10f,
+        -0.18f, 1.32f, -0.14f,
+        -0.06f, -0.42f, 1.48f
+    )
     private var bgHandler: Handler? = null
     private var activeTextureView: TextureView? = null
     private var chosenSize: Size = Size(1280, 720)
@@ -241,7 +247,8 @@ class Camera2Controller(
                             whiteLevel = rawWhiteLevel,
                             rGain = lastRGain,
                             gGain = lastGGain,
-                            bGain = lastBGain
+                            bGain = lastBGain,
+                            ccm3x3 = lastCcm.copyOf()
                         )
                         if (rawChannel?.trySend(frame)?.isSuccess == true) {
                             burstCapturedCount++
@@ -408,9 +415,29 @@ class Camera2Controller(
                     val exp = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 33_000_000L
                     val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 400
                     result.get(CaptureResult.COLOR_CORRECTION_GAINS)?.let { gains ->
-                        lastRGain = gains.red.coerceIn(0.8f, 3.2f)
-                        lastGGain = ((gains.greenEven + gains.greenOdd) * 0.5f).coerceIn(0.8f, 2.0f)
-                        lastBGain = gains.blue.coerceIn(0.8f, 3.2f)
+                        val gMid = maxOf(0.01f, (gains.greenEven + gains.greenOdd) * 0.5f)
+                        // Normalize gains relative to green so overall exposure stays neutral
+                        lastRGain = (gains.red / gMid).coerceIn(0.8f, 3.5f)
+                        lastGGain = 1.0f
+                        lastBGain = (gains.blue / gMid).coerceIn(0.8f, 3.5f)
+                    }
+                    result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let { ccm ->
+                        val m = FloatArray(9)
+                        var idx = 0
+                        var valid = true
+                        for (row in 0..2) {
+                            var rowSum = 0f
+                            for (col in 0..2) {
+                                // Android ColorSpaceTransform.getElement takes (column, row)
+                                val rat = ccm.getElement(col, row)
+                                val v = if (rat.denominator != 0) rat.toFloat() else (if (row == col) 1f else 0f)
+                                if (!v.isFinite()) { valid = false }
+                                m[idx++] = v
+                                rowSum += v
+                            }
+                            if (rowSum < 0.25f || rowSum > 2.5f) valid = false
+                        }
+                        if (valid) lastCcm = m
                     }
                     val approxLuma = if (exp < 2_000_000L) 0.22
                     else (0.18 * (10_000_000.0 / maxOf(exp, 1_000_000L))).coerceIn(0.008, 0.35)

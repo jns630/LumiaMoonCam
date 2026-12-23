@@ -587,14 +587,20 @@ object ImageStacker {
             val hg = (g / origLum * convLum).coerceIn(0f, 1f)
             val hb = (b / origLum * convLum).coerceIn(0f, 1f)
 
-            val radMix = (if (astroPreClean) 0.45f else 0.30f) + 0.35f * dream
+            // Keep natural hue intact while adding subtle luminous tapetum radiance
+            val radMix = (if (astroPreClean) 0.22f else 0.14f) + 0.18f * dream
             val radR = (convLum * (if (astroPreClean) 1.08f else 0.94f)).coerceIn(0f, 1f)
             val radG = (convLum * 1.04f).coerceIn(0f, 1f)
             val radB = (convLum * (if (astroPreClean) 0.92f else 1.08f)).coerceIn(0f, 1f)
 
-            out[i3] = (hr * (1f - radMix) + radR * radMix).coerceIn(0f, 1f)
-            out[i3 + 1] = (hg * (1f - radMix) + radG * radMix).coerceIn(0f, 1f)
-            out[i3 + 2] = (hb * (1f - radMix) + radB * radMix).coerceIn(0f, 1f)
+            val mr = (hr * (1f - radMix) + radR * radMix).coerceIn(0f, 1f)
+            val mg = (hg * (1f - radMix) + radG * radMix).coerceIn(0f, 1f)
+            val mb = (hb * (1f - radMix) + radB * radMix).coerceIn(0f, 1f)
+            val ml = 0.2126f * mr + 0.7152f * mg + 0.0722f * mb
+            val catSat = 1.16f + 0.18f * dream
+            out[i3] = (ml + (mr - ml) * catSat).coerceIn(0f, 1f)
+            out[i3 + 1] = (ml + (mg - ml) * catSat).coerceIn(0f, 1f)
+            out[i3 + 2] = (ml + (mb - ml) * catSat).coerceIn(0f, 1f)
         }
 
         // Ethereal light-halo convergence pass (everything radiates & merges softly into light)
@@ -656,9 +662,9 @@ object ImageStacker {
 
         // Cool white balance FIRST when lifting night -> daylight to strip orange sodium/terrace cast
         // (matching VeraLux + Snapseed daylight formula: Temperature -35, Tint -5)
-        val rWb = if (isDaylight) 1.0f + 0.04f * dream else 1.0f - 0.14f * dream
-        val gWb = if (isDaylight) 1.0f + 0.01f * dream else 1.0f - 0.02f * dream
-        val bWb = if (isDaylight) 1.0f - 0.03f * dream else 1.0f + 0.18f * dream
+        val rWb = if (isDaylight) 1.0f + 0.04f * dream else 1.0f - 0.10f * dream
+        val gWb = if (isDaylight) 1.0f + 0.01f * dream else 1.0f - 0.01f * dream
+        val bWb = if (isDaylight) 1.0f - 0.03f * dream else 1.0f + 0.14f * dream
 
         // Auto-Calc hyperbolic Log D strength with Protect b = 6.0 highlight/lamp recovery
         val protectB = 6.0f
@@ -669,7 +675,7 @@ object ImageStacker {
             ((targetBg / anchorBg) * (1.2f + 1.6f * dream)).coerceIn(1.2f, 22.0f)
         }
         val normAsinh = asinh(dStrength)
-        val colorGrip = if (isDaylight) 0.80f else (0.95f - 0.12f * dream)
+        val colorGrip = if (isDaylight) 0.94f else (0.98f - 0.06f * dream)
 
         val developed = FloatArray(count * 3)
         for (i in 0 until count) {
@@ -704,7 +710,7 @@ object ImageStacker {
             b = ((b - 0.5f) * contrast + 0.5f).coerceIn(0f, 1f)
 
             val lFinal = 0.2126f * r + 0.7152f * g + 0.0722f * b
-            val sat = if (isDaylight) (1.04f + 0.14f * dream) else (1.08f + 0.20f * dream)
+            val sat = if (isDaylight) (1.16f + 0.16f * dream) else (1.20f + 0.24f * dream)
             developed[i3] = (lFinal + (r - lFinal) * sat).coerceIn(0f, 1f)
             developed[i3 + 1] = (lFinal + (g - lFinal) * sat).coerceIn(0f, 1f)
             developed[i3 + 2] = (lFinal + (b - lFinal) * sat).coerceIn(0f, 1f)

@@ -20,7 +20,12 @@ data class RawFrameData(
     val whiteLevel: Float,
     val rGain: Float,
     val gGain: Float,
-    val bGain: Float
+    val bGain: Float,
+    val ccm3x3: FloatArray = floatArrayOf(
+        1.55f, -0.45f, -0.10f,
+        -0.18f, 1.32f, -0.14f,
+        -0.06f, -0.42f, 1.48f
+    )
 )
 
 /**
@@ -164,9 +169,15 @@ class RawSensorStacker(
                 val g2Raw = ((px[g2Idx].toInt() and 0xFFFF) - blG2) / max(1f, wl - blG2)
                 val bRaw = ((px[bIdx].toInt() and 0xFFFF) - blB) / max(1f, wl - blB)
 
-                val r = (rRaw * frame.rGain).coerceIn(0f, 1f)
-                val g = (((g1Raw + g2Raw) * 0.5f) * frame.gGain).coerceIn(0f, 1f)
-                val b = (bRaw * frame.bGain).coerceIn(0f, 1f)
+                val rWb = (rRaw * frame.rGain).coerceAtLeast(0f)
+                val gWb = (((g1Raw + g2Raw) * 0.5f) * frame.gGain).coerceAtLeast(0f)
+                val bWb = (bRaw * frame.bGain).coerceAtLeast(0f)
+
+                // Apply Camera2 3x3 COLOR_CORRECTION_TRANSFORM (camera RGB -> linear sRGB)
+                val c = frame.ccm3x3
+                val r = (c[0] * rWb + c[1] * gWb + c[2] * bWb).coerceIn(0f, 1f)
+                val g = (c[3] * rWb + c[4] * gWb + c[5] * bWb).coerceIn(0f, 1f)
+                val b = (c[6] * rWb + c[7] * gWb + c[8] * bWb).coerceIn(0f, 1f)
 
                 val di = y * width + x
                 val di3 = di * 3
